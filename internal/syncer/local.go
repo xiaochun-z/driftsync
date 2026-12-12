@@ -33,16 +33,36 @@ func (s *Syncer) localCleanupExcluded(ctx context.Context) error {
 		}
 		if !s.filter.ShouldSync(rel, false) {
 			lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel))
+			if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, lp); err != nil {
+				log.Printf("unsafe path for excluded file %s: %v", rel, err)
+				continue
+			}
 
-			// Only attempt trash if the file exists locally. If trashing fails (e.g. file locked),
-			// keep the DB record so cleanup is retried on the next sync.
-			if _, err := os.Lstat(lp); err == nil {
-				if trashErr := s.moveToTrash(lp); trashErr != nil {
-					log.Printf("trash error for excluded file %s: %v", rel, trashErr)
-					continue
+			// Only attempt trash if the file exists locally and has no unsynced local edits.
+			// If trashing or reading fails (e.g. file locked), keep the DB record so cleanup is retried.
+			if info, err := os.Lstat(lp); err == nil {
+				if !info.IsDir() {
+					dbOld, dbErr := store.GetByPathFull(ctx, s.db, rel)
+					if dbErr != nil && !errors.Is(dbErr, sql.ErrNoRows) {
+						log.Printf("db load error for excluded file %s: %v", rel, dbErr)
+						continue
+					}
+					localHash, hashErr := scan.HashFile(lp)
+					if hashErr != nil {
+						log.Printf("hash error for excluded file %s: %v", rel, hashErr)
+						continue
+					}
+					if dbOld == nil || localHash != dbOld.Shasum {
+						log.Printf("[SAFETY] Skipping local cleanup for excluded file %s: local file has unsynced modifications.", rel)
+					} else {
+						if trashErr := s.moveToTrash(lp); trashErr != nil {
+							log.Printf("trash error for excluded file %s: %v", rel, trashErr)
+							continue
+						}
+						log.Printf("clean up locally excluded: %s", rel)
+						s.trackChange("cleanup (local)", rel, 0)
+					}
 				}
-				log.Printf("clean up locally excluded: %s", rel)
-				s.trackChange("cleanup (local)", rel, 0)
 			} else if !os.IsNotExist(err) {
 				log.Printf("stat error for excluded file %s: %v", rel, err)
 				continue
@@ -118,7 +138,11 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 		return fmt.Errorf("safety abort: mass deletion detected (%d/%d files, %.1f%%), refusing to auto-delete cloud files", len(toDelete), trackedCount, pct)
 	}
 
+	var deleteErrs []error
 	for _, rel := range toDelete {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel))
 
 		// Safety double-check: abort if the file appeared between scan and now.
@@ -144,6 +168,9 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 			err = s.g.DeleteByPath(ctx, "/"+rel)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if isUploadConflict(err) {
 				// Cloud item changed since our last sync (412 Precondition Failed).
 				// Preserve the newer cloud version; Phase 2 cloudDelta will pull it down.
@@ -151,6 +178,7 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 				continue
 			}
 			log.Printf("cloud delete FAIL %s: %v", rel, err)
+			deleteErrs = append(deleteErrs, fmt.Errorf("cloud delete %s: %w", rel, err))
 			continue
 		}
 		s.trackChange("delete (local→cloud)", rel, 0)
@@ -166,7 +194,7 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 			return fmt.Errorf("db delete after cloud delete %s: %w", rel, delErr)
 		}
 	}
-	return nil
+	return errors.Join(deleteErrs...)
 }
 
 // localScanAndUpload scans the local directory and uploads files that are new

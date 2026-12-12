@@ -398,3 +398,107 @@ func TestSaveConfigResetsTokensAndDeltaOnAuthChange(t *testing.T) {
 		t.Fatal("expected stored OAuth tokens to be cleared when Tenant changed")
 	}
 }
+
+func TestSaveConfigAuthChangeCancelsInFlightRemote(t *testing.T) {
+	sandbox := t.TempDir()
+	home := filepath.Join(sandbox, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", filepath.Join(sandbox, "appdata"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sandbox, "xdg"))
+
+	ws := filepath.Join(sandbox, "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	defer a.closeSharedState()
+	if err := a.SetWorkspaceLocation(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	syncDir := filepath.Join(sandbox, "sync")
+	initial := &config.Config{Tenant: "consumers", ClientID: "client-1", LocalPath: syncDir}
+	if err := initial.Save(getConfigPath()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-flight GetRemoteItems request.
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan struct{})
+	a.syncMu.Lock()
+	a.remoteCancels = map[int]context.CancelFunc{1: cancel}
+	a.remoteWg.Add(1)
+	a.syncMu.Unlock()
+	go func() {
+		defer a.remoteWg.Done()
+		<-reqCtx.Done()
+		close(cancelled)
+	}()
+
+	updated := &config.Config{Tenant: "organizations", ClientID: "client-1", LocalPath: syncDir}
+	if err := a.SaveConfig(updated); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("expected SaveConfig auth change to cancel and wait for in-flight remote request")
+	}
+}
+
+func TestSetWorkspaceLocationCancelsRemoteAndClosesSharedDB(t *testing.T) {
+	sandbox := t.TempDir()
+	home := filepath.Join(sandbox, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", filepath.Join(sandbox, "appdata"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sandbox, "xdg"))
+
+	ws1 := filepath.Join(sandbox, "ws1")
+	ws2 := filepath.Join(sandbox, "ws2")
+	for _, dir := range []string{ws1, ws2} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a := NewApp()
+	defer a.closeSharedState()
+	if _, err := a.acquireDB(filepath.Join(ws1, "driftsync.db")); err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancelled := make(chan struct{})
+	a.syncMu.Lock()
+	a.remoteCancels = map[int]context.CancelFunc{1: cancel}
+	a.remoteWg.Add(1)
+	a.syncMu.Unlock()
+	go func() {
+		defer a.remoteWg.Done()
+		<-reqCtx.Done()
+		close(cancelled)
+	}()
+
+	if err := a.SetWorkspaceLocation(ws2); err != nil {
+		t.Fatalf("SetWorkspaceLocation: %v", err)
+	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("expected SetWorkspaceLocation to cancel and wait for in-flight remote request")
+	}
+	a.stateMu.Lock()
+	dbNil := a.sharedDB == nil
+	a.stateMu.Unlock()
+	if !dbNil {
+		t.Fatal("expected SetWorkspaceLocation to close sharedDB")
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiaochun-z/driftsync/internal/config"
 	"github.com/xiaochun-z/driftsync/internal/graph"
+	"github.com/xiaochun-z/driftsync/internal/scan"
 	"github.com/xiaochun-z/driftsync/internal/store"
 )
 
@@ -339,5 +340,122 @@ func TestEnsureWithinRootNoSymlink(t *testing.T) {
 	inside := filepath.Join(root, "sub", "file.txt")
 	if err := ensureWithinRootNoSymlink(root, inside); err != nil {
 		t.Fatalf("expected normal inside path to pass, got %v", err)
+	}
+}
+
+func TestLocalCleanupExcludedPreservesModifiedFile(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	root := t.TempDir()
+	cleanPath := filepath.Join(root, "excluded", "clean.txt")
+	dirtyPath := filepath.Join(root, "excluded", "dirty.txt")
+	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cleanPath, []byte("original-clean"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dirtyPath, []byte("original-dirty"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cleanHash, err := scan.HashFile(cleanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirtyOrigHash, err := scan.HashFile(dirtyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertItem(ctx, db, store.Item{ID: "id-clean", PathRel: "excluded/clean.txt", Shasum: cleanHash}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertItem(ctx, db, store.Item{ID: "id-dirty", PathRel: "excluded/dirty.txt", Shasum: dirtyOrigHash}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify dirty.txt locally before excluding its folder.
+	if err := os.WriteFile(dirtyPath, []byte("unsynced-local-edit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		LocalPath: root,
+		Sync:      &config.SelectiveYAML{Exclude: []string{"/excluded"}},
+	}
+	s := NewSyncer(cfg, db, nil)
+	if err := s.localCleanupExcluded(ctx); err != nil {
+		t.Fatalf("localCleanupExcluded: %v", err)
+	}
+
+	// Unmodified excluded file should be moved to trash.
+	if _, err := os.Stat(cleanPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unmodified excluded file to be trashed, stat err: %v", err)
+	}
+	// Locally modified excluded file must remain intact on disk.
+	got, err := os.ReadFile(dirtyPath)
+	if err != nil || string(got) != "unsynced-local-edit" {
+		t.Fatalf("expected locally modified excluded file to be preserved, got %q err %v", string(got), err)
+	}
+	// Both DB records should be untracked.
+	paths, err := store.ListAllPaths(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 0 {
+		t.Fatalf("expected excluded DB records to be removed, got %v", paths)
+	}
+}
+
+func TestLocalDetectAndDeleteCloudPropagatesErrorAndStopsResurrection(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	root := t.TempDir()
+	if _, err := store.BindSyncRoot(ctx, db, root); err != nil {
+		t.Fatal(err)
+	}
+	// Keep one file on disk so the empty-root circuit breaker does not fire.
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertItem(ctx, db, store.Item{ID: "id-keep", PathRel: "keep.txt", ETag: "e1", Shasum: "h1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertItem(ctx, db, store.Item{ID: "id-del", PathRel: "deleted.txt", ETag: "e2", Shasum: "h2"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var deltaCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			http.Error(w, "temporary backend outage", http.StatusInternalServerError)
+			return
+		}
+		deltaCalls.Add(1)
+		http.Error(w, "unexpected delta call after delete failure", http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	g := graph.NewClient(server.Client())
+	g.Base = server.URL
+	s := NewSyncer(&config.Config{
+		LocalPath: root, UploadFromLocal: true, DownloadFromCloud: true,
+	}, db, g)
+
+	err = s.SyncOnce(ctx)
+	if err == nil || !strings.Contains(err.Error(), "local→cloud delete") {
+		t.Fatalf("expected Phase 1 delete error to abort SyncOnce, got %v", err)
+	}
+	if deltaCalls.Load() != 0 {
+		t.Fatalf("Phase 2 cloudDelta must not run after cloud delete failure (would resurrect deleted file); got %d delta calls", deltaCalls.Load())
 	}
 }

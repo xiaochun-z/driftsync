@@ -204,7 +204,16 @@ onUnmounted(() => {
   eventOffs.length = 0
 })
 
-const mergeExcludeRules = (existing: string[] | undefined, treeRules: string[]): string[] => {
+const normalizeExcludeRule = (rule: string): string => {
+  const s = rule.replace(/\\/g, '/').trim().replace(/\/\*$/, '')
+  return s.length > 1 ? s.replace(/\/+$/, '') : s
+}
+
+const mergeExcludeRules = (
+  existing: string[] | undefined,
+  treeRules: string[],
+  managedRoots: string[] = []
+): string[] => {
   const merged: string[] = []
   const seen = new Set<string>()
   const add = (rule: string) => {
@@ -213,12 +222,16 @@ const mergeExcludeRules = (existing: string[] | undefined, treeRules: string[]):
       merged.push(rule)
     }
   }
-  // Preserve manual non-tree rules (e.g. relative patterns or globs like "*.tmp", "node_modules")
+  const normRoots = managedRoots.map(normalizeExcludeRule).filter(r => r.length > 0 && r !== '/')
+  const isManagedByTree = (normBase: string): boolean => {
+    return normRoots.some(root => normBase === root || normBase.startsWith(root + '/'))
+  }
+  // Preserve manual rules: relative patterns, globs, and anchored paths that do not
+  // fall under any remote root node currently represented in the UI tree (e.g. local-only dirs).
   if (existing) {
     for (const rule of existing) {
-      const normalized = rule.replace(/\\/g, '/').trim()
-      const base = normalized.replace(/\/\*$/, '')
-      if (!base.startsWith('/') || base.includes('*') || base.includes('?')) {
+      const base = normalizeExcludeRule(rule)
+      if (!base.startsWith('/') || base.includes('*') || base.includes('?') || !isManagedByTree(base)) {
         add(rule)
       }
     }
@@ -244,7 +257,8 @@ const saveConfig = async () => {
       if (!config.value.Sync) {
         config.value.Sync = {}
       }
-      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules)
+      const managedRoots = wizardRootNodes.value.map((n: any) => n.path)
+      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules, managedRoots)
     }
 
     await SaveConfig(config.value)
@@ -274,7 +288,8 @@ const completeSetup = async () => {
       if (!config.value.Sync) {
         config.value.Sync = {}
       }
-      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules)
+      const managedRoots = wizardRootNodes.value.map((n: any) => n.path)
+      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules, managedRoots)
     }
 
     await SaveConfig(config.value)

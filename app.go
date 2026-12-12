@@ -200,6 +200,29 @@ func (a *App) GetAppVersion() string {
 	return Version
 }
 
+// cancelAndWaitRemote cancels all in-flight GetRemoteItems requests and waits
+// up to timeout for them to release shared DB/auth handles.
+func (a *App) cancelAndWaitRemote(timeout time.Duration) error {
+	a.syncMu.Lock()
+	for _, cancel := range a.remoteCancels {
+		cancel()
+	}
+	a.syncMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		a.remoteWg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("timed out waiting for in-flight remote browse requests to finish")
+	}
+}
+
 // SetWorkspaceLocation creates or updates the workspace pointer file.
 // This allows users to place their configuration in an arbitrary directory.
 func (a *App) SetWorkspaceLocation(targetPath string) error {
@@ -208,7 +231,13 @@ func (a *App) SetWorkspaceLocation(targetPath string) error {
 		a.syncMu.Unlock()
 		return fmt.Errorf("cannot change workspace location while sync or reset is in progress")
 	}
+	a.opBusy = true
 	a.syncMu.Unlock()
+	defer func() {
+		a.syncMu.Lock()
+		a.opBusy = false
+		a.syncMu.Unlock()
+	}()
 
 	absPath, err := filepath.Abs(targetPath)
 	if err != nil {
@@ -216,6 +245,10 @@ func (a *App) SetWorkspaceLocation(targetPath string) error {
 	}
 	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
 		return fmt.Errorf("target is not a valid directory")
+	}
+
+	if err := a.cancelAndWaitRemote(5 * time.Second); err != nil {
+		return err
 	}
 
 	home, err := os.UserHomeDir()
@@ -233,6 +266,7 @@ func (a *App) SetWorkspaceLocation(targetPath string) error {
 		return err
 	}
 	_ = os.Chmod(ptrPath, 0o600)
+	a.closeSharedState()
 	return nil
 }
 
@@ -296,15 +330,23 @@ func (a *App) SaveConfig(cfg *config.Config) error {
 
 	oldCfg, _ := config.Load(getConfigPath())
 
-	err := cfg.Save(getConfigPath())
-	if err != nil {
-		return err
-	}
-
 	rulesChanged := oldCfg != nil && (syncRulesKey(oldCfg.Sync) != syncRulesKey(cfg.Sync) ||
 		strings.TrimSpace(oldCfg.SyncListPath) != strings.TrimSpace(cfg.SyncListPath))
 	authChanged := oldCfg != nil && (strings.TrimSpace(oldCfg.Tenant) != strings.TrimSpace(cfg.Tenant) ||
 		strings.TrimSpace(oldCfg.ClientID) != strings.TrimSpace(cfg.ClientID))
+
+	if authChanged {
+		// Stop any in-flight GetRemoteItems (e.g. device-code login or token refresh)
+		// before clearing stored tokens so stale auth flows cannot write old tokens back.
+		if err := a.cancelAndWaitRemote(5 * time.Second); err != nil {
+			return err
+		}
+	}
+
+	err := cfg.Save(getConfigPath())
+	if err != nil {
+		return err
+	}
 
 	if rulesChanged || authChanged {
 		db, err := a.acquireDB(getDBPath())

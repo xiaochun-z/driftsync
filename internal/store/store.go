@@ -148,7 +148,34 @@ func (s *TokenStore) Save(ctx context.Context, t *Tokens) error {
 		   refresh_token=excluded.refresh_token,
 		   expires_at=excluded.expires_at`,
 		a, r, t.ExpiresAt.Unix())
-	return err
+	if err != nil {
+		return err
+	}
+	tightenDBSidecarPermissions(ctx, s.db)
+	return nil
+}
+
+// tightenDBSidecarPermissions ensures the SQLite database file and any newly
+// created WAL/SHM sidecars are restricted to owner-only permissions (0600).
+func tightenDBSidecarPermissions(ctx context.Context, db *sql.DB) {
+	rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			continue
+		}
+		if name == "main" && file != "" {
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				_ = os.Chmod(file+suffix, 0o600)
+			}
+			break
+		}
+	}
 }
 
 func (s *TokenStore) Clear(ctx context.Context) error {
