@@ -2,10 +2,12 @@ package graph
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -164,5 +166,39 @@ func TestUploadSmall_SetsContentLength(t *testing.T) {
 	}
 	if gotContentLength != 11 {
 		t.Fatalf("expected explicit Content-Length 11, got %d", gotContentLength)
+	}
+}
+
+func TestPreauthClientRejectsRedirectDowngradeAndPrivateIPs(t *testing.T) {
+	c := NewClient(http.DefaultClient)
+	if c.UploadHTTP == nil || c.UploadHTTP == http.DefaultClient {
+		t.Fatal("expected NewClient to initialize a dedicated UploadHTTP client")
+	}
+	for _, bad := range []string{
+		"https://127.0.0.1/file",
+		"https://localhost/file",
+		"https://169.254.169.254/latest/meta-data",
+		"https://10.0.0.1/internal",
+		"http://public.dm.files.1drv.com/item",
+	} {
+		if err := c.validatePreauthURL(bad); err == nil {
+			t.Errorf("expected validatePreauthURL(%q) to fail in production", bad)
+		}
+	}
+	// CheckRedirect must reject a redirect to an untrusted/HTTP URL.
+	req, _ := http.NewRequest(http.MethodGet, "http://evil.example/file", nil)
+	prev, _ := http.NewRequest(http.MethodGet, "https://public.dm.files.1drv.com/item", nil)
+	if err := c.UploadHTTP.CheckRedirect(req, []*http.Request{prev}); err == nil {
+		t.Fatal("expected UploadHTTP.CheckRedirect to reject HTTP downgrade redirect")
+	}
+}
+
+func TestDriveItemOmitsNilFolderInJSON(t *testing.T) {
+	b, err := json.Marshal(DriveItem{ID: "f1", Name: "doc.txt", File: &DriveItemFile{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"folder"`) {
+		t.Fatalf("expected nil Folder to be omitted from JSON, got %s", string(b))
 	}
 }

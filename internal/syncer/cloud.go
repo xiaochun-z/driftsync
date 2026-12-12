@@ -272,7 +272,13 @@ func (s *Syncer) reconcileMissing(ctx context.Context, cloudAlive map[string]str
 		}
 		// File is in DB but not in cloud → cloud deleted it.
 		lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(p))
-		if _, statErr := os.Stat(lp); statErr == nil {
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, lp); err != nil {
+			return err
+		}
+		if info, statErr := os.Lstat(lp); statErr == nil {
+			if info.IsDir() {
+				continue
+			}
 			dbOld, err := store.GetByPathFull(ctx, s.db, p)
 			if err != nil {
 				return err

@@ -972,3 +972,40 @@ func TestUploadConflictUseCloudRevertsLocalAndKeepBothPreservesHash(t *testing.T
 		}
 	})
 }
+
+func TestPendingRenamesClearedImmediatelyAfterCleanup(t *testing.T) {
+	ctx := context.Background()
+	s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unexpected", 400)
+	})
+	oldPath := filepath.Join(s.cfg.LocalPath, "old.txt")
+	newPath := filepath.Join(s.cfg.LocalPath, "new.txt")
+	for _, p := range []string{oldPath, newPath} {
+		if err := os.WriteFile(p, []byte("same"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := scan.HashFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertItem(ctx, s.db, store.Item{ID: "f1", PathRel: "new.txt", ETag: "e1", Shasum: h, Size: 4}); err != nil {
+		t.Fatal(err)
+	}
+	plan := &deltaPlan{
+		paths:    map[string]string{"f1": "new.txt"},
+		oldPaths: map[string]store.Item{"f1": {ID: "f1", PathRel: "old.txt", Shasum: h}},
+	}
+	pending, _ := json.Marshal(plan.oldPaths)
+	if err := store.SetMeta(ctx, s.db, "pending_renames", string(pending)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run cleanupRenamedPaths WITHOUT CommitCheckpoint (simulating a later failure).
+	if err := s.cleanupRenamedPaths(ctx, plan); err != nil {
+		t.Fatalf("cleanupRenamedPaths: %v", err)
+	}
+	if _, err := store.GetMeta(ctx, s.db, "pending_renames"); err == nil {
+		t.Fatal("expected pending_renames to be deleted immediately after cleanup")
+	}
+}

@@ -102,7 +102,8 @@ func renameCaseOnly(oldPath, newPath string) error {
 // --- Trash & Path Safety ---
 
 // ensureWithinRootNoSymlink verifies target stays inside root and that no
-// existing path component strictly under root is a symbolic link.
+// existing path component strictly under root is a symbolic link or Windows
+// directory junction / reparse point.
 func ensureWithinRootNoSymlink(root, target string) error {
 	rel, err := filepath.Rel(root, target)
 	if err != nil {
@@ -115,6 +116,7 @@ func ensureWithinRootNoSymlink(root, target string) error {
 		return fmt.Errorf("path escapes sync root: %q", target)
 	}
 	cur := root
+	lastExisting := root
 	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
 		if part == "" || part == "." {
 			continue
@@ -127,8 +129,19 @@ func ensureWithinRootNoSymlink(root, target string) error {
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to traverse symlink inside sync root: %s", cur)
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("refusing to traverse symlink or junction inside sync root: %s", cur)
+		}
+		lastExisting = cur
+	}
+	if lastExisting != root {
+		if rootReal, err := filepath.EvalSymlinks(root); err == nil {
+			if curReal, err := filepath.EvalSymlinks(lastExisting); err == nil {
+				relReal, err := filepath.Rel(rootReal, curReal)
+				if err != nil || (relReal != "." && !filepath.IsLocal(relReal)) {
+					return fmt.Errorf("resolved path escapes sync root: %s", lastExisting)
+				}
+			}
 		}
 	}
 	return nil

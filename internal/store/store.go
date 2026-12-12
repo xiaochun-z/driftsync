@@ -68,6 +68,12 @@ func Open(path string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
+	if path != "" && path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		// Tighten permissions on SQLite WAL/SHM sidecar files created by the driver.
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Chmod(path+suffix, 0o600)
+		}
+	}
 	return db, nil
 }
 
@@ -84,6 +90,11 @@ func SetMeta(ctx context.Context, db *sql.DB, key, value string) error {
 		`INSERT INTO meta(key, value) VALUES(?, ?)
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 		key, value)
+	return err
+}
+
+func DeleteMeta(ctx context.Context, db *sql.DB, key string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM meta WHERE key = ?`, key)
 	return err
 }
 
@@ -110,16 +121,32 @@ func (s *TokenStore) Load(ctx context.Context) (*Tokens, error) {
 	if err != nil {
 		return nil, err
 	}
+	a, err = unprotectSecret(a)
+	if err != nil {
+		return nil, err
+	}
+	r, err = unprotectSecret(r)
+	if err != nil {
+		return nil, err
+	}
 	return &Tokens{AccessToken: a, RefreshToken: r, ExpiresAt: time.Unix(exp, 0)}, nil
 }
 
 func (s *TokenStore) Save(ctx context.Context, t *Tokens) error {
-	_, err := s.db.ExecContext(ctx,
+	a, err := protectSecret(t.AccessToken)
+	if err != nil {
+		return err
+	}
+	r, err := protectSecret(t.RefreshToken)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO tokens(id, access_token, refresh_token, expires_at) VALUES (1, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   access_token=excluded.access_token,
 		   refresh_token=excluded.refresh_token,
 		   expires_at=excluded.expires_at`,
-		t.AccessToken, t.RefreshToken, t.ExpiresAt.Unix())
+		a, r, t.ExpiresAt.Unix())
 	return err
 }

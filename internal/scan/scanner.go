@@ -52,8 +52,14 @@ func ScanDir(root string) ([]Entry, error) {
 			return nil
 		}
 
-		// Robustness: Skip symlinks, sockets, pipes, devices to avoid
-		// infinite sync loops (size mismatch) or read errors.
+		// Robustness & Safety: Skip symlinks, Windows NTFS junctions (ModeIrregular),
+		// sockets, pipes, and devices to avoid escaping the sync root or sync loops.
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if !d.IsDir() && !d.Type().IsRegular() {
 			return nil
 		}

@@ -89,7 +89,7 @@ const loadWizardNodes = async (rethrow = false) => {
     wizardRootNodes.value = items.map((item: any) => ({
       name: item.name,
       path: "/" + item.name,
-      isFolder: item.folder !== undefined,
+      isFolder: !!item.folder,
       children: []
     }))
   } catch (e) {
@@ -136,6 +136,7 @@ const loadConfig = async () => {
     }
   } catch (e) {
     console.error("Failed to load config:", e)
+    pushLog({ type: 'info', text: "Error loading config: " + e })
   }
 }
 
@@ -344,6 +345,7 @@ const startSync = async () => {
     await StartSync()
   } catch (e: any) {
     pushLog({ type: 'info', text: "Error: " + e })
+  } finally {
     isSyncing.value = false
   }
 }
@@ -354,8 +356,7 @@ const stopSync = async () => {
   } catch (e: any) {
     console.error(e)
   }
-  isSyncing.value = false
-  pushLog({ type: 'info', text: "Sync stopped by user." })
+  pushLog({ type: 'info', text: "Stopping sync..." })
 }
 
 const openBrowser = () => {

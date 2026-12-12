@@ -252,3 +252,92 @@ func TestSyncRulesKey_NilEqualsEmpty(t *testing.T) {
 		t.Fatal("non-empty exclude rule should differ from nil")
 	}
 }
+
+func TestOpenDirectoryRejectsRegularFileAndUNC(t *testing.T) {
+	a := NewApp()
+	filePath := filepath.Join(t.TempDir(), "payload.exe")
+	if err := os.WriteFile(filePath, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.OpenDirectory(filePath); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected OpenDirectory to reject regular file, got %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := a.OpenDirectory(`\\attacker\share\folder`); err == nil || !strings.Contains(err.Error(), "UNC") {
+			t.Fatalf("expected OpenDirectory to reject UNC path on Windows, got %v", err)
+		}
+	}
+}
+
+func TestGetConfigPreservesCorruptConfigFile(t *testing.T) {
+	sandbox := t.TempDir()
+	home := filepath.Join(sandbox, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", filepath.Join(sandbox, "appdata"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sandbox, "xdg"))
+
+	ws := filepath.Join(sandbox, "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	if err := a.SetWorkspaceLocation(ws); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := getConfigPath()
+	broken := "tenant: consumers\n  bad_indent: [unclosed\n"
+	if err := os.WriteFile(cfgPath, []byte(broken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.GetConfig(); err == nil {
+		t.Fatal("expected GetConfig to return error on corrupt YAML")
+	}
+	got, err := os.ReadFile(cfgPath)
+	if err != nil || string(got) != broken {
+		t.Fatalf("GetConfig overwrote corrupt config.yaml: got %q, err %v", string(got), err)
+	}
+}
+
+func TestSaveConfigRejectsNilAndOpBusy(t *testing.T) {
+	a := NewApp()
+	if err := a.SaveConfig(nil); err == nil {
+		t.Fatal("expected SaveConfig(nil) to fail")
+	}
+	a.opBusy = true
+	defer func() { a.opBusy = false }()
+	err := a.SaveConfig(&config.Config{
+		Tenant:    "consumers",
+		ClientID:  "abc",
+		LocalPath: t.TempDir(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "in progress") {
+		t.Fatalf("expected opBusy rejection, got %v", err)
+	}
+}
+
+func TestAcquireDBAndAuthReusesSingleInstance(t *testing.T) {
+	a := NewApp()
+	defer a.closeSharedState()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	cfg := &config.Config{Tenant: "consumers", ClientID: "client-1"}
+
+	db1, auth1, err := a.acquireDBAndAuth(dbPath, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db2, auth2, err := a.acquireDBAndAuth(dbPath, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db1 != db2 {
+		t.Fatal("expected shared *sql.DB instance to be reused")
+	}
+	if auth1 != auth2 {
+		t.Fatal("expected shared *auth.DeviceCodeClient instance to be reused")
+	}
+}

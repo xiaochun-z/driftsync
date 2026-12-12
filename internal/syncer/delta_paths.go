@@ -287,16 +287,33 @@ func (s *Syncer) cleanupRenamedPaths(ctx context.Context, p *deltaPlan) error {
 			dirs = append(dirs, filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel)))
 		}
 	}
+	flushPending := func() error {
+		s.dbMu.Lock()
+		defer s.dbMu.Unlock()
+		if len(p.oldPaths) == 0 {
+			return store.DeleteMeta(ctx, s.db, "pending_renames")
+		}
+		pending, err := json.Marshal(p.oldPaths)
+		if err != nil {
+			return err
+		}
+		return store.SetMeta(ctx, s.db, "pending_renames", string(pending))
+	}
+
+	hadPending := len(p.oldPaths) > 0
 	for id, old := range p.oldPaths {
 		if occupied[pathKey(old.PathRel)] {
+			delete(p.oldPaths, id)
 			continue
 		}
 		// Do not remove excluded or conflict-only files that were not committed.
 		current, err := store.GetByID(ctx, s.db, id)
 		if errors.Is(err, sql.ErrNoRows) {
+			delete(p.oldPaths, id)
 			continue
 		}
 		if err != nil {
+			_ = flushPending()
 			return err
 		}
 		if current.PathRel != p.paths[id] {
@@ -304,31 +321,50 @@ func (s *Syncer) cleanupRenamedPaths(ctx context.Context, p *deltaPlan) error {
 		}
 		lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(old.PathRel))
 		newPath := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(current.PathRel))
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, lp); err != nil {
+			_ = flushPending()
+			return err
+		}
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, newPath); err != nil {
+			_ = flushPending()
+			return err
+		}
 		// Defense-in-depth for case-insensitive volumes (including mounted FS on Linux):
 		// never trash the file if old and new paths resolve to the same physical entry.
 		if isSameLocalFile(lp, newPath) {
+			delete(p.oldPaths, id)
 			continue
 		}
 		h, err := scan.HashFile(lp)
 		if os.IsNotExist(err) {
+			delete(p.oldPaths, id)
 			continue
 		}
 		if err != nil {
+			_ = flushPending()
 			return err
 		}
 		if h != old.Shasum {
 			if err := os.Rename(lp, makeConflictPath(newPath, "local")); err != nil {
+				_ = flushPending()
 				return err
 			}
 		} else if err := s.moveToTrash(lp); err != nil {
+			_ = flushPending()
 			return err
 		}
+		delete(p.oldPaths, id)
 		for dir := filepath.Dir(lp); ; dir = filepath.Dir(dir) {
 			rel, err := filepath.Rel(s.cfg.LocalPath, dir)
 			if err != nil || rel == "." || !filepath.IsLocal(rel) {
 				break
 			}
 			dirs = append(dirs, dir)
+		}
+	}
+	if hadPending {
+		if err := flushPending(); err != nil {
+			return err
 		}
 	}
 	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +24,38 @@ type Client struct {
 }
 
 func NewClient(httpClient *http.Client) *Client {
-	return &Client{HTTP: httpClient, Base: "https://graph.microsoft.com/v1.0"}
+	c := &Client{HTTP: httpClient, Base: "https://graph.microsoft.com/v1.0"}
+	c.UploadHTTP = c.newPreauthClient()
+	return c
+}
+
+func (c *Client) newPreauthClient() *http.Client {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if err := c.validatePreauthURL(req.URL.String()); err != nil {
+				return fmt.Errorf("refusing redirect to untrusted preauthenticated URL: %w", err)
+			}
+			return nil
+		},
+	}
 }
 
 // validateSameOriginURL ensures pagination/delta links stay on the same scheme and host as Base.
@@ -42,19 +74,30 @@ func (c *Client) validateSameOriginURL(rawURL string) error {
 	return nil
 }
 
-// validatePreauthURL ensures preauthenticated download/upload URLs use HTTPS in production
-// (allowing loopback HTTP only when Base itself is a local HTTP test server).
+// validatePreauthURL ensures preauthenticated download/upload URLs use HTTPS
+// and do not target loopback/private/link-local addresses in production
+// (allowing loopback HTTP/HTTPS only when Base itself is a local HTTP test server).
 func (c *Client) validatePreauthURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("invalid preauthenticated URL %q", rawURL)
 	}
+	baseURL, baseErr := url.Parse(c.Base)
+	isLocalTestBase := baseErr == nil && strings.EqualFold(baseURL.Scheme, "http")
+	h := u.Hostname()
+
 	if strings.EqualFold(u.Scheme, "https") {
+		if !isLocalTestBase {
+			if strings.EqualFold(h, "localhost") {
+				return fmt.Errorf("refusing loopback preauthenticated URL: %s://%s", u.Scheme, u.Host)
+			}
+			if ip := net.ParseIP(h); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+				return fmt.Errorf("refusing non-public IP preauthenticated URL: %s://%s", u.Scheme, u.Host)
+			}
+		}
 		return nil
 	}
-	baseURL, err := url.Parse(c.Base)
-	if err == nil && strings.EqualFold(baseURL.Scheme, "http") && strings.EqualFold(u.Scheme, "http") {
-		h := u.Hostname()
+	if isLocalTestBase && strings.EqualFold(u.Scheme, "http") {
 		if strings.EqualFold(u.Host, baseURL.Host) || h == "127.0.0.1" || h == "localhost" || h == "::1" {
 			return nil
 		}
@@ -87,11 +130,11 @@ type DriveItem struct {
 	ETag                 string                    `json:"eTag"`
 	CTag                 string                    `json:"cTag"`
 	LastModifiedDateTime string                    `json:"lastModifiedDateTime"`
-	File                 *DriveItemFile            `json:"file"`
-	Folder               *DriveItemFolder          `json:"folder"`
-	ParentReference      *DriveItemParentReference `json:"parentReference"`
-	Deleted              map[string]any            `json:"deleted"`
-	Root                 map[string]any            `json:"root"`
+	File                 *DriveItemFile            `json:"file,omitempty"`
+	Folder               *DriveItemFolder          `json:"folder,omitempty"`
+	ParentReference      *DriveItemParentReference `json:"parentReference,omitempty"`
+	Deleted              map[string]any            `json:"deleted,omitempty"`
+	Root                 map[string]any            `json:"root,omitempty"`
 }
 
 func (c *Client) GetItemByID(ctx context.Context, id string) (*DriveItem, error) {

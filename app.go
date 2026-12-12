@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -27,8 +29,16 @@ type App struct {
 	cancelFn      context.CancelFunc
 	remoteCancels map[int]context.CancelFunc
 	nextRemoteID  int
+	opBusy        bool
 	syncMu        sync.Mutex
 	syncWg        sync.WaitGroup
+	remoteWg      sync.WaitGroup
+
+	stateMu       sync.Mutex
+	sharedDB      *sql.DB
+	sharedDBPath  string
+	sharedAuth    *auth.DeviceCodeClient
+	sharedAuthKey string
 }
 
 // isDangerousPath checks whether a path is root, user home, current directory, or a critical system directory.
@@ -94,6 +104,98 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 }
 
+// shutdown gracefully stops any active sync/remote requests and closes the DB.
+func (a *App) shutdown(ctx context.Context) {
+	a.StopSync()
+	done := make(chan struct{})
+	go func() {
+		a.syncWg.Wait()
+		a.remoteWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+	a.closeSharedState()
+}
+
+func (a *App) emitEvent(name string, data ...interface{}) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, name, data...)
+	}
+}
+
+// acquireDBLocked returns the shared SQLite handle for dbPath.
+// Caller must hold a.stateMu.
+func (a *App) acquireDBLocked(dbPath string) (*sql.DB, error) {
+	if a.sharedDB != nil && samePath(a.sharedDBPath, dbPath) {
+		return a.sharedDB, nil
+	}
+	if a.sharedDB != nil {
+		_ = a.sharedDB.Close()
+		a.sharedDB = nil
+		a.sharedDBPath = ""
+		a.sharedAuth = nil
+		a.sharedAuthKey = ""
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	a.sharedDB = db
+	a.sharedDBPath = dbPath
+	return db, nil
+}
+
+// acquireDB returns the shared SQLite handle for the current workspace DB path,
+// ensuring SetMaxOpenConns(1) serializes all operations across StartSync,
+// GetRemoteItems, and SaveConfig.
+func (a *App) acquireDB(dbPath string) (*sql.DB, error) {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.acquireDBLocked(dbPath)
+}
+
+// acquireDBAndAuth returns the shared DB and DeviceCodeClient for cfg so
+// concurrent StartSync and GetRemoteItems share refreshMu and avoid OAuth
+// refresh-token rotation races.
+func (a *App) acquireDBAndAuth(dbPath string, cfg *config.Config) (*sql.DB, *auth.DeviceCodeClient, error) {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	db, err := a.acquireDBLocked(dbPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	authKey := dbPath + "|" + cfg.Tenant + "|" + cfg.ClientID
+	if a.sharedAuth != nil && a.sharedAuthKey == authKey {
+		return db, a.sharedAuth, nil
+	}
+	tokStore := store.NewTokenStore(db)
+	authClient := auth.NewDeviceCodeClient(cfg.Tenant, cfg.ClientID, tokStore)
+	authClient.OnDeviceCode = func(userCode, verificationURI string) {
+		a.emitEvent("deviceCode", map[string]string{
+			"userCode":        userCode,
+			"verificationURI": verificationURI,
+		})
+	}
+	a.sharedAuth = authClient
+	a.sharedAuthKey = authKey
+	return db, authClient, nil
+}
+
+func (a *App) closeSharedState() {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if a.sharedDB != nil {
+		_ = a.sharedDB.Close()
+		a.sharedDB = nil
+	}
+	a.sharedDBPath = ""
+	a.sharedAuth = nil
+	a.sharedAuthKey = ""
+}
+
 func (a *App) GetAppVersion() string {
 	return Version
 }
@@ -101,6 +203,13 @@ func (a *App) GetAppVersion() string {
 // SetWorkspaceLocation creates or updates the workspace pointer file.
 // This allows users to place their configuration in an arbitrary directory.
 func (a *App) SetWorkspaceLocation(targetPath string) error {
+	a.syncMu.Lock()
+	if a.cancelFn != nil || a.opBusy {
+		a.syncMu.Unlock()
+		return fmt.Errorf("cannot change workspace location while sync or reset is in progress")
+	}
+	a.syncMu.Unlock()
+
 	absPath, err := filepath.Abs(targetPath)
 	if err != nil {
 		return err
@@ -139,11 +248,15 @@ func (a *App) GetConfig() (*config.Config, error) {
 	cfgPath := getConfigPath()
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		// Return and automatically save default config if it fails to load
-		defCfg := config.FromEnvFallback()
-		defCfg.IsFirstRun = true
-		_ = defCfg.Save(cfgPath)
-		return defCfg, nil
+		// Only initialize default config when config.yaml does not exist.
+		// Never overwrite an existing config file on parse or transient I/O errors.
+		if errors.Is(err, os.ErrNotExist) {
+			defCfg := config.FromEnvFallback()
+			defCfg.IsFirstRun = true
+			_ = defCfg.Save(cfgPath)
+			return defCfg, nil
+		}
+		return nil, fmt.Errorf("failed to load config %s: %w", cfgPath, err)
 	}
 	return cfg, nil
 }
@@ -156,12 +269,26 @@ func syncRulesKey(s *config.SelectiveYAML) string {
 }
 
 func (a *App) SaveConfig(cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("configuration cannot be nil")
+	}
+
 	a.syncMu.Lock()
-	running := a.cancelFn != nil
-	a.syncMu.Unlock()
-	if running {
+	if a.cancelFn != nil {
+		a.syncMu.Unlock()
 		return fmt.Errorf("cannot save configuration while sync is running")
 	}
+	if a.opBusy {
+		a.syncMu.Unlock()
+		return fmt.Errorf("another configuration or reset operation is in progress")
+	}
+	a.opBusy = true
+	a.syncMu.Unlock()
+	defer func() {
+		a.syncMu.Lock()
+		a.opBusy = false
+		a.syncMu.Unlock()
+	}()
 
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -175,14 +302,13 @@ func (a *App) SaveConfig(cfg *config.Config) error {
 	}
 
 	if oldCfg != nil && syncRulesKey(oldCfg.Sync) != syncRulesKey(cfg.Sync) {
-		db, err := store.Open(getDBPath())
+		db, err := a.acquireDB(getDBPath())
 		if err == nil {
 			ctx := a.ctx
 			if ctx == nil {
 				ctx = context.Background()
 			}
 			_ = store.SetMeta(ctx, db, "delta_link", "")
-			db.Close()
 		}
 	}
 
@@ -196,12 +322,22 @@ func (a *App) SelectDirectory() (string, error) {
 }
 
 func (a *App) OpenDirectory(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("directory path is empty")
+	}
+	if goRuntime.GOOS == "windows" && strings.HasPrefix(dir, `\\`) {
+		return fmt.Errorf("refusing to open UNC path %q", dir)
+	}
 	absPath, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
+	if goRuntime.GOOS == "windows" && strings.HasPrefix(absPath, `\\`) {
+		return fmt.Errorf("refusing to open UNC path %q", absPath)
+	}
 
-	if _, err := os.Stat(absPath); os.IsNotExist(err) {
+	if info, err := os.Stat(absPath); os.IsNotExist(err) {
 		res, err := runtime.MessageDialog(a.ctx, runtime.MessageDialogOptions{
 			Type:          runtime.QuestionDialog,
 			Title:         "Directory Not Found",
@@ -220,6 +356,8 @@ func (a *App) OpenDirectory(dir string) error {
 		}
 	} else if err != nil {
 		return err
+	} else if !info.IsDir() {
+		return fmt.Errorf("path is not a directory: %s", absPath)
 	}
 
 	var cmd string
@@ -265,15 +403,22 @@ func (a *App) LocateFile(target string) error {
 
 	switch goRuntime.GOOS {
 	case "windows":
+		// explorer.exe splits /select, arguments on commas; fall back to opening the parent folder.
+		if strings.Contains(absPath, ",") {
+			return exec.Command("explorer", filepath.Dir(absPath)).Start()
+		}
 		return exec.Command("explorer", "/select,"+absPath).Start()
 	case "darwin":
 		return exec.Command("open", "-R", absPath).Start()
 	default:
-		// Attempt dbus-send on Linux to highlight the file using a properly encoded file URI
+		// Attempt dbus-send on Linux to highlight the file using a properly encoded file URI.
+		// dbus-send splits array:string:... on commas, so fall back to xdg-open if the URI has a comma.
 		fileURI := (&url.URL{Scheme: "file", Path: absPath}).String()
-		err := exec.Command("dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", "array:string:"+fileURI, "string:").Run()
-		if err == nil {
-			return nil
+		if !strings.Contains(fileURI, ",") {
+			err := exec.Command("dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", "array:string:"+fileURI, "string:").Run()
+			if err == nil {
+				return nil
+			}
 		}
 		// Fallback: open parent directory
 		return exec.Command("xdg-open", filepath.Dir(absPath)).Start()
@@ -285,6 +430,10 @@ func (a *App) StartSync() error {
 	if a.cancelFn != nil {
 		a.syncMu.Unlock()
 		return fmt.Errorf("sync is already running")
+	}
+	if a.opBusy {
+		a.syncMu.Unlock()
+		return fmt.Errorf("cannot start sync while configuration or reset is in progress")
 	}
 
 	parentCtx := a.ctx
@@ -315,21 +464,9 @@ func (a *App) StartSync() error {
 	}
 
 	dbPath := getDBPath()
-	db, err := store.Open(dbPath)
+	db, authClient, err := a.acquireDBAndAuth(dbPath, cfg)
 	if err != nil {
 		return fmt.Errorf("open db: %w", err)
-	}
-	defer db.Close()
-
-	tokStore := store.NewTokenStore(db)
-	authClient := auth.NewDeviceCodeClient(cfg.Tenant, cfg.ClientID, tokStore)
-
-	// Inject Wails event emission for device code
-	authClient.OnDeviceCode = func(userCode, verificationURI string) {
-		runtime.EventsEmit(a.ctx, "deviceCode", map[string]string{
-			"userCode":        userCode,
-			"verificationURI": verificationURI,
-		})
 	}
 
 	httpClient := authClient.AuthorizedClient(syncCtx)
@@ -340,17 +477,17 @@ func (a *App) StartSync() error {
 	}
 
 	// Tell frontend login is done
-	runtime.EventsEmit(a.ctx, "loginSuccess")
+	a.emitEvent("loginSuccess")
 
 	s := syncer.NewSyncer(cfg, db, g)
 
 	s.OnSyncEvent = func(action, path string) {
 		msg := fmt.Sprintf("[%s] %s", strings.ToUpper(action), path)
-		runtime.EventsEmit(a.ctx, "syncEvent", msg)
+		a.emitEvent("syncEvent", msg)
 	}
 
 	// Send an event that sync started
-	runtime.EventsEmit(a.ctx, "syncStarted")
+	a.emitEvent("syncStarted")
 
 	if err := s.SyncOnce(syncCtx); err != nil {
 		if syncCtx.Err() != nil {
@@ -359,7 +496,7 @@ func (a *App) StartSync() error {
 		return fmt.Errorf("sync error: %w", err)
 	}
 
-	runtime.EventsEmit(a.ctx, "syncCompleted")
+	a.emitEvent("syncCompleted")
 	return nil
 }
 
@@ -446,12 +583,26 @@ func removeLocalData(path string, statePaths []string) ([]string, error) {
 
 // StartOver wipes all user configuration, local files, and the database.
 func (a *App) StartOver() error {
+	a.syncMu.Lock()
+	if a.opBusy {
+		a.syncMu.Unlock()
+		return fmt.Errorf("another configuration or reset operation is in progress")
+	}
+	a.opBusy = true
+	a.syncMu.Unlock()
+	defer func() {
+		a.syncMu.Lock()
+		a.opBusy = false
+		a.syncMu.Unlock()
+	}()
+
 	a.StopSync()
 
-	// Wait up to 5 seconds for any running sync process to gracefully exit and release database/file handles
+	// Wait up to 5 seconds for any running sync/remote process to gracefully exit and release database/file handles
 	done := make(chan struct{})
 	go func() {
 		a.syncWg.Wait()
+		a.remoteWg.Wait()
 		close(done)
 	}()
 
@@ -460,6 +611,8 @@ func (a *App) StartOver() error {
 	case <-time.After(5 * time.Second):
 		return fmt.Errorf("timed out waiting for active sync to stop before StartOver")
 	}
+
+	a.closeSharedState()
 
 	localPath, statePaths := a.startOverPaths()
 	var remainingDirs []string
@@ -494,20 +647,26 @@ func (a *App) GetRemoteItems(relPath string) ([]graph.DriveItem, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	reqCtx, cancel := context.WithCancel(parentCtx)
 	a.syncMu.Lock()
+	if a.opBusy {
+		a.syncMu.Unlock()
+		return nil, fmt.Errorf("cannot browse remote items while configuration or reset is in progress")
+	}
+	reqCtx, cancel := context.WithCancel(parentCtx)
 	if a.remoteCancels == nil {
 		a.remoteCancels = make(map[int]context.CancelFunc)
 	}
 	a.nextRemoteID++
 	reqID := a.nextRemoteID
 	a.remoteCancels[reqID] = cancel
+	a.remoteWg.Add(1)
 	a.syncMu.Unlock()
 	defer func() {
 		cancel()
 		a.syncMu.Lock()
 		delete(a.remoteCancels, reqID)
 		a.syncMu.Unlock()
+		a.remoteWg.Done()
 	}()
 
 	cfgPath := getConfigPath()
@@ -520,21 +679,9 @@ func (a *App) GetRemoteItems(relPath string) ([]graph.DriveItem, error) {
 	}
 
 	dbPath := getDBPath()
-	db, err := store.Open(dbPath)
+	_, authClient, err := a.acquireDBAndAuth(dbPath, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
-	}
-	defer db.Close()
-
-	tokStore := store.NewTokenStore(db)
-	authClient := auth.NewDeviceCodeClient(cfg.Tenant, cfg.ClientID, tokStore)
-
-	// Inject Wails event emission for device code
-	authClient.OnDeviceCode = func(userCode, verificationURI string) {
-		runtime.EventsEmit(a.ctx, "deviceCode", map[string]string{
-			"userCode":        userCode,
-			"verificationURI": verificationURI,
-		})
 	}
 
 	httpClient := authClient.AuthorizedClient(reqCtx)
@@ -544,7 +691,7 @@ func (a *App) GetRemoteItems(relPath string) ([]graph.DriveItem, error) {
 		return nil, fmt.Errorf("login failed: %w", err)
 	}
 
-	runtime.EventsEmit(a.ctx, "loginSuccess")
+	a.emitEvent("loginSuccess")
 
 	items, err := g.ListChildren(reqCtx, relPath)
 	if err != nil {

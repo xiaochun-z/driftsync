@@ -215,3 +215,19 @@ func TestTokenStore_Overwrite(t *testing.T) {
 		t.Fatalf("expected 'new' after overwrite, got %q", loaded.AccessToken)
 	}
 }
+
+func TestTokenStore_LegacyPlaintextCompatibility(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tokens(id, access_token, refresh_token, expires_at) VALUES (1, 'legacy-access', 'legacy-refresh', 9999999)`); err != nil {
+		t.Fatal(err)
+	}
+	ts := NewTokenStore(db)
+	loaded, err := ts.Load(ctx)
+	if err != nil {
+		t.Fatalf("Load legacy plaintext token: %v", err)
+	}
+	if loaded.AccessToken != "legacy-access" || loaded.RefreshToken != "legacy-refresh" {
+		t.Fatalf("unexpected legacy token values: %+v", loaded)
+	}
+}
