@@ -34,19 +34,26 @@ func (s *Syncer) localCleanupExcluded(ctx context.Context) error {
 		if !s.filter.ShouldSync(rel, false) {
 			lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel))
 
-			// Only attempt trash if the file exists locally
-			if _, err := os.Stat(lp); err == nil {
+			// Only attempt trash if the file exists locally. If trashing fails (e.g. file locked),
+			// keep the DB record so cleanup is retried on the next sync.
+			if _, err := os.Lstat(lp); err == nil {
 				if trashErr := s.moveToTrash(lp); trashErr != nil {
 					log.Printf("trash error for excluded file %s: %v", rel, trashErr)
-				} else {
-					log.Printf("clean up locally excluded: %s", rel)
-					s.trackChange("cleanup (local)", rel, 0)
+					continue
 				}
+				log.Printf("clean up locally excluded: %s", rel)
+				s.trackChange("cleanup (local)", rel, 0)
+			} else if !os.IsNotExist(err) {
+				log.Printf("stat error for excluded file %s: %v", rel, err)
+				continue
 			}
 
 			s.dbMu.Lock()
-			_ = store.DeleteByPath(ctx, s.db, rel)
+			delErr := store.DeleteByPath(ctx, s.db, rel)
 			s.dbMu.Unlock()
+			if delErr != nil {
+				log.Printf("db delete error for excluded file %s: %v", rel, delErr)
+			}
 		}
 	}
 	return nil
@@ -129,8 +136,11 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 		}
 		s.trackChange("delete (local→cloud)", rel, 0)
 		s.dbMu.Lock()
-		_ = store.DeleteByPath(ctx, s.db, rel)
+		delErr := store.DeleteByPath(ctx, s.db, rel)
 		s.dbMu.Unlock()
+		if delErr != nil {
+			return fmt.Errorf("db delete after cloud delete %s: %w", rel, delErr)
+		}
 	}
 	return nil
 }

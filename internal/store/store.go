@@ -32,6 +32,9 @@ func Open(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Serialize SQLite connections through a single pooled handle to prevent SQLITE_BUSY
+	// across concurrent writers (e.g. token refreshes and sync worker upserts).
+	db.SetMaxOpenConns(1)
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS tokens (
 			id INTEGER PRIMARY KEY,
