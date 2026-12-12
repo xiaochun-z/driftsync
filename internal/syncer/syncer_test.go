@@ -135,9 +135,15 @@ func TestIsInternalConflictFile(t *testing.T) {
 	}{
 		{"notes/file-conflict-20240101-120000.md", true},
 		{"notes/file.local-conflict-20240101.md", true},
+		{"notes/file.cloud-conflict-20260522-040009-ABCDEF12.txt", true},
+		{makeConflictName("docs/report.pdf", "cloud"), true},
+		{makeConflictName("Makefile", "local"), true},
 		{"notes/normal.md", false},
 		{"conflict/normal.md", false},
 		{"notes/file-conflicting.md", false},
+		{"notes/git-conflict-guide.md", false},
+		{"git-conflict-notes/readme.md", false},
+		{"docs/team-conflict-resolution.docx", false},
 	}
 	for _, c := range cases {
 		if got := isInternalConflictFile(c.path); got != c.want {

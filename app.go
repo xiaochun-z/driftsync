@@ -112,12 +112,16 @@ func (a *App) SetWorkspaceLocation(targetPath string) error {
 	}
 
 	driftsyncDir := filepath.Join(home, ".driftsync")
-	if err := os.MkdirAll(driftsyncDir, 0755); err != nil {
+	if err := os.MkdirAll(driftsyncDir, 0o700); err != nil {
 		return err
 	}
 
 	ptrPath := filepath.Join(driftsyncDir, "workspace.txt")
-	return os.WriteFile(ptrPath, []byte(absPath), 0644)
+	if err := os.WriteFile(ptrPath, []byte(absPath), 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(ptrPath, 0o600)
+	return nil
 }
 
 func getConfigPath() string {

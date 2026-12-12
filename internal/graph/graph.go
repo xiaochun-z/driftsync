@@ -25,6 +25,42 @@ func NewClient(httpClient *http.Client) *Client {
 	return &Client{HTTP: httpClient, Base: "https://graph.microsoft.com/v1.0"}
 }
 
+// validateSameOriginURL ensures pagination/delta links stay on the same scheme and host as Base.
+func (c *Client) validateSameOriginURL(rawURL string) error {
+	baseURL, err := url.Parse(c.Base)
+	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
+		return fmt.Errorf("invalid graph base URL %q", c.Base)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid graph URL %q", rawURL)
+	}
+	if !strings.EqualFold(u.Scheme, baseURL.Scheme) || !strings.EqualFold(u.Host, baseURL.Host) {
+		return fmt.Errorf("untrusted graph URL origin %s://%s (expected %s://%s)", u.Scheme, u.Host, baseURL.Scheme, baseURL.Host)
+	}
+	return nil
+}
+
+// validatePreauthURL ensures preauthenticated download/upload URLs use HTTPS in production
+// (allowing loopback HTTP only when Base itself is a local HTTP test server).
+func (c *Client) validatePreauthURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("invalid preauthenticated URL %q", rawURL)
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	baseURL, err := url.Parse(c.Base)
+	if err == nil && strings.EqualFold(baseURL.Scheme, "http") && strings.EqualFold(u.Scheme, "http") {
+		h := u.Hostname()
+		if strings.EqualFold(u.Host, baseURL.Host) || h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing non-HTTPS preauthenticated URL: %s://%s", u.Scheme, u.Host)
+}
+
 type DriveItemHashes struct {
 	Sha256Hash string `json:"sha256Hash"`
 }
@@ -98,6 +134,9 @@ func (e *DeltaGoneError) Error() string {
 func (c *Client) RootDelta(ctx context.Context, deltaLink string) (*DeltaResponse, error) {
 	var u string
 	if deltaLink != "" {
+		if err := c.validateSameOriginURL(deltaLink); err != nil {
+			return nil, err
+		}
 		u = deltaLink
 	} else {
 		u = c.Base + "/me/drive/root/delta"
@@ -207,6 +246,11 @@ func (c *Client) ListChildren(ctx context.Context, relPath string) ([]DriveItem,
 		resp.Body.Close()
 
 		allItems = append(allItems, page.Value...)
+		if page.NextLink != "" {
+			if err := c.validateSameOriginURL(page.NextLink); err != nil {
+				return nil, err
+			}
+		}
 		u = page.NextLink
 	}
 
@@ -260,6 +304,9 @@ func (c *Client) DownloadToChecked(ctx context.Context, itemID, destPath, expect
 	dl, _ := meta["@microsoft.graph.downloadUrl"].(string)
 	if dl == "" {
 		return fmt.Errorf("no @microsoft.graph.downloadUrl on item %s", itemID)
+	}
+	if err := c.validatePreauthURL(dl); err != nil {
+		return err
 	}
 
 	// Disable timeout for large file downloads; rely on ctx cancellation instead.
@@ -609,6 +656,9 @@ func (c *Client) createUploadSession(ctx context.Context, safePath, ifMatch stri
 	}
 	if out.UploadURL == "" {
 		return "", fmt.Errorf("empty uploadUrl")
+	}
+	if err := c.validatePreauthURL(out.UploadURL); err != nil {
+		return "", err
 	}
 	return out.UploadURL, nil
 }

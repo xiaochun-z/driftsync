@@ -94,6 +94,34 @@ func TestValidate_ClampsWorkers(t *testing.T) {
 	if c.UploadParallel != 4 {
 		t.Fatalf("UploadParallel should be clamped to 4, got %d", c.UploadParallel)
 	}
+	if c.Tenant != "consumers" {
+		t.Fatalf("empty Tenant should default to consumers, got %q", c.Tenant)
+	}
+}
+
+func TestValidate_InvalidTenant(t *testing.T) {
+	badTenants := []string{
+		"../evil",
+		"consumers/extra",
+		"consumers?foo=bar",
+		"consumers#frag",
+		"user@evil.com",
+		"has space",
+	}
+	for _, tenant := range badTenants {
+		c := &Config{Tenant: tenant, ClientID: "abc", LocalPath: "/tmp/sync"}
+		if err := c.Validate(); err == nil {
+			t.Errorf("expected error for invalid tenant %q, got nil", tenant)
+		}
+	}
+
+	goodTenants := []string{"consumers", "common", "organizations", "contoso.onmicrosoft.com", "3ae224c9-f16c-42d1-bf5d-44151f2b99fa"}
+	for _, tenant := range goodTenants {
+		c := &Config{Tenant: tenant, ClientID: "abc", LocalPath: "/tmp/sync"}
+		if err := c.Validate(); err != nil {
+			t.Errorf("expected valid tenant %q, got error: %v", tenant, err)
+		}
+	}
 }
 
 func TestLoad_ValidYAML(t *testing.T) {

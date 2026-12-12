@@ -25,8 +25,8 @@ func GetAppDir() string {
 	configDir, err := os.UserConfigDir()
 	if err == nil {
 		appDir := filepath.Join(configDir, "driftsync")
-		// Ensure the directory exists
-		os.MkdirAll(appDir, 0755)
+		// Ensure the directory exists with owner-only permissions
+		_ = os.MkdirAll(appDir, 0o700)
 		return appDir
 	}
 

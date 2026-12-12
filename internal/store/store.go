@@ -3,6 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -10,6 +13,20 @@ import (
 
 // Open creates or opens the SQLite database at path and ensures the schema exists.
 func Open(path string) (*sql.DB, error) {
+	if path != "" && path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, err
+			}
+		}
+		// Pre-create with owner-only permissions since the DB stores OAuth tokens.
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		_ = f.Close()
+		_ = os.Chmod(path, 0o600)
+	}
 	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -44,6 +61,7 @@ func Open(path string) (*sql.DB, error) {
 	}
 	for _, q := range schema {
 		if _, err := db.Exec(q); err != nil {
+			_ = db.Close()
 			return nil, err
 		}
 	}

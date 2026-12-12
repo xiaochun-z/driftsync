@@ -171,23 +171,48 @@ onMounted(async () => {
   })
 })
 
+const mergeExcludeRules = (existing: string[] | undefined, treeRules: string[]): string[] => {
+  const merged: string[] = []
+  const seen = new Set<string>()
+  const add = (rule: string) => {
+    if (!seen.has(rule)) {
+      seen.add(rule)
+      merged.push(rule)
+    }
+  }
+  // Preserve manual non-tree rules (e.g. relative patterns or globs like "*.tmp", "node_modules")
+  if (existing) {
+    for (const rule of existing) {
+      const normalized = rule.replace(/\\/g, '/').trim()
+      const base = normalized.replace(/\/\*$/, '')
+      if (!base.startsWith('/') || base.includes('*') || base.includes('?')) {
+        add(rule)
+      }
+    }
+  }
+  for (const rule of treeRules) {
+    add(rule)
+  }
+  return merged
+}
+
 const saveConfig = async () => {
   if (isSaving.value) return;
   isSaving.value = true;
   try {
-    const rules: string[] = []
-    if (folderNodeRefs.value) {
+    if (wizardRootNodes.value.length > 0 && folderNodeRefs.value && folderNodeRefs.value.length > 0) {
+      const rules: string[] = []
       folderNodeRefs.value.forEach((n: any) => {
         if (n && typeof n.getExcludeRules === 'function') {
           rules.push(...n.getExcludeRules())
         }
       })
+
+      if (!config.value.Sync) {
+        config.value.Sync = {}
+      }
+      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules)
     }
-    
-    if (!config.value.Sync) {
-      config.value.Sync = {}
-    }
-    config.value.Sync.Exclude = rules
 
     await SaveConfig(config.value)
     
@@ -205,19 +230,19 @@ const saveConfig = async () => {
 
 const completeSetup = async () => {
   try {
-    const rules: string[] = []
-    if (setupFolderNodeRefs.value) {
+    if (wizardRootNodes.value.length > 0 && setupFolderNodeRefs.value && setupFolderNodeRefs.value.length > 0) {
+      const rules: string[] = []
       setupFolderNodeRefs.value.forEach((n: any) => {
         if (n && typeof n.getExcludeRules === 'function') {
           rules.push(...n.getExcludeRules())
         }
       })
+
+      if (!config.value.Sync) {
+        config.value.Sync = {}
+      }
+      config.value.Sync.Exclude = mergeExcludeRules(config.value.Sync.Exclude, rules)
     }
-    
-    if (!config.value.Sync) {
-      config.value.Sync = {}
-    }
-    config.value.Sync.Exclude = rules
 
     await SaveConfig(config.value)
     localStorage.setItem('driftsync_setup_done', 'true')

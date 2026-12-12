@@ -14,19 +14,25 @@ const expanded = ref(false)
 const loading = ref(false)
 const children = ref<any[]>([])
 
+const normalizeRulePath = (p: string): string => {
+  const s = p.replace(/\\/g, '/').trim().replace(/\/\*$/, '')
+  return s.length > 1 ? s.replace(/\/+$/, '') : s
+}
+
 const getInitialState = (path: string, parentState?: number): number => {
   if (parentState === 0) return 0;
   
   if (!props.config || !props.config.Sync || !props.config.Sync.Exclude) {
     return 1;
   }
-  const excludes: string[] = props.config.Sync.Exclude;
+  const excludes: string[] = props.config.Sync.Exclude.map(normalizeRulePath);
+  const normPath = normalizeRulePath(path);
   
-  if (excludes.includes(path)) {
+  if (excludes.includes(normPath)) {
     return 0;
   }
   
-  const prefix = path === '/' ? '/' : path + '/';
+  const prefix = normPath === '/' ? '/' : normPath + '/';
   const hasExcludedChildren = excludes.some(ex => ex.startsWith(prefix));
   if (hasExcludedChildren) {
     return 2;
@@ -92,22 +98,10 @@ const checkboxClass = computed(() => {
 const onToggle = () => {
   // Toggle: if indeterminate or unchecked -> checked. if checked -> unchecked.
   const newState = props.node.state === 1 ? 0 : 1
-  props.node.state = newState
-  
-  // Propagate to all loaded children
-  setChildrenState(children.value, newState)
+  forceStateAction(newState)
   
   // Emit to parent to recalculate
   emit('toggle')
-}
-
-const setChildrenState = (nodes: any[], state: number) => {
-  nodes.forEach(n => {
-    n.state = state
-    if (n.children && n.children.length > 0) {
-      setChildrenState(n.children, state)
-    }
-  })
 }
 
 const childRefs = ref<any[]>([])
@@ -136,11 +130,21 @@ const getExcludeRules = (): string[] => {
     // Completely unchecked
     rules.push(props.node.path)
   } else if (props.node.state === 2) {
-    // Indeterminate: check children
-    if (childRefs.value) {
+    // Indeterminate: if children were loaded, delegate to them; otherwise preserve
+    // existing sub-path exclusions from config so unexpanded branches are never wiped.
+    if (children.value.length > 0 && childRefs.value && childRefs.value.length > 0) {
       childRefs.value.forEach((c: any) => {
-        rules.push(...c.getExcludeRules())
+        if (c && typeof c.getExcludeRules === 'function') {
+          rules.push(...c.getExcludeRules())
+        }
       })
+    } else if (props.config?.Sync?.Exclude) {
+      const prefix = normalizeRulePath(props.node.path) + '/'
+      for (const ex of props.config.Sync.Exclude as string[]) {
+        if (normalizeRulePath(ex).startsWith(prefix)) {
+          rules.push(ex)
+        }
+      }
     }
   }
   return rules
@@ -148,11 +152,15 @@ const getExcludeRules = (): string[] => {
 
 const forceStateAction = (newState: number) => {
   props.node.state = newState
-  if (children.value.length > 0) {
-    setChildrenState(children.value, newState)
-  }
+  children.value.forEach(c => {
+    c.state = newState
+  })
   if (childRefs.value) {
-    childRefs.value.forEach((c: any) => c.forceState(newState))
+    childRefs.value.forEach((c: any) => {
+      if (c && typeof c.forceState === 'function') {
+        c.forceState(newState)
+      }
+    })
   }
 }
 
@@ -190,6 +198,7 @@ defineExpose({ getExcludeRules, forceState: forceStateAction })
         v-for="child in children" 
         :key="child.id" 
         :node="child"
+        :config="config"
         @toggle="onChildToggle"
         ref="childRefs"
       />

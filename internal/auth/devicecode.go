@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,10 +25,15 @@ type DeviceCodeClient struct {
 	Store      *store.TokenStore
 	httpClient *http.Client
 
+	// Optional overrides for testing. Empty values default to Microsoft's production endpoints.
+	AuthBase    string
+	AllowedHost string
+
 	OnDeviceCode func(userCode, verificationURI string)
 
-	mu     sync.RWMutex
-	cached *store.Tokens
+	mu        sync.RWMutex
+	refreshMu sync.Mutex
+	cached    *store.Tokens
 }
 
 func NewDeviceCodeClient(tenant, clientID string, st *store.TokenStore) *DeviceCodeClient {
@@ -50,11 +56,39 @@ func (c *DeviceCodeClient) getCached() *store.Tokens {
 	return c.cached
 }
 
+func (c *DeviceCodeClient) authBase() string {
+	if c.AuthBase != "" {
+		return strings.TrimRight(c.AuthBase, "/")
+	}
+	return "https://login.microsoftonline.com"
+}
+
 func (c *DeviceCodeClient) tokenEndpoint() string {
-	return fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", c.Tenant)
+	return fmt.Sprintf("%s/%s/oauth2/v2.0/token", c.authBase(), url.PathEscape(c.Tenant))
 }
 func (c *DeviceCodeClient) deviceEndpoint() string {
-	return fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/devicecode", c.Tenant)
+	return fmt.Sprintf("%s/%s/oauth2/v2.0/devicecode", c.authBase(), url.PathEscape(c.Tenant))
+}
+
+// isAllowedTokenURL ensures Bearer tokens are only sent to the intended Graph API host.
+func (c *DeviceCodeClient) isAllowedTokenURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if c.AllowedHost != "" {
+		if !strings.EqualFold(u.Host, c.AllowedHost) {
+			return false
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return true
+		}
+		h := u.Hostname()
+		return strings.EqualFold(u.Scheme, "http") && (h == "127.0.0.1" || h == "localhost" || h == "::1")
+	}
+	port := u.Port()
+	return strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Hostname(), "graph.microsoft.com") &&
+		(port == "" || port == "443")
 }
 
 // authRoundTripper injects an up-to-date Bearer token before each request.
@@ -64,6 +98,9 @@ type authRoundTripper struct {
 }
 
 func (rt *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !rt.c.isAllowedTokenURL(req.URL) {
+		return nil, fmt.Errorf("refusing to send authorization token to untrusted URL: %s://%s", req.URL.Scheme, req.URL.Host)
+	}
 	ctx := req.Context()
 	tok, err := rt.c.getValidToken(ctx)
 	if err != nil {
@@ -82,7 +119,18 @@ func (c *DeviceCodeClient) AuthorizedClient(ctx context.Context) *http.Client {
 		MaxIdleConnsPerHost: 64,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	return &http.Client{Transport: &authRoundTripper{base: base, c: c}}
+	return &http.Client{
+		Transport: &authRoundTripper{base: base, c: c},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !c.isAllowedTokenURL(req.URL) {
+				return fmt.Errorf("refusing redirect to untrusted URL: %s://%s", req.URL.Scheme, req.URL.Host)
+			}
+			return nil
+		},
+	}
 }
 
 // EnsureLogin verifies that a valid token is available, starting an interactive
@@ -99,6 +147,15 @@ func (c *DeviceCodeClient) getValidToken(ctx context.Context) (*store.Tokens, er
 	if t := c.getCached(); t != nil && time.Until(t.ExpiresAt) > 2*time.Minute {
 		return t, nil
 	}
+
+	// Serialize refresh attempts across concurrent workers to avoid thundering herd
+	// and refresh-token rotation races.
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	if t := c.getCached(); t != nil && time.Until(t.ExpiresAt) > 2*time.Minute {
+		return t, nil
+	}
 	t, err := c.Store.Load(ctx)
 	if err != nil {
 		return nil, errors.New("no valid token")
@@ -108,6 +165,9 @@ func (c *DeviceCodeClient) getValidToken(ctx context.Context) (*store.Tokens, er
 		return t, nil
 	}
 	// Token exists but is near expiry — attempt silent refresh.
+	if t.RefreshToken == "" {
+		return nil, errors.New("no valid token")
+	}
 	if nt, err := c.refresh(ctx, t.RefreshToken); err == nil {
 		return nt, nil
 	}
@@ -198,8 +258,11 @@ type tokenResponse struct {
 }
 
 func (t tokenResponse) toTokens() (*store.Tokens, error) {
-	if t.TokenType != "Bearer" {
+	if !strings.EqualFold(t.TokenType, "Bearer") {
 		return nil, fmt.Errorf("unexpected token_type %q (want Bearer)", t.TokenType)
+	}
+	if t.AccessToken == "" {
+		return nil, errors.New("empty access_token in token response")
 	}
 	return &store.Tokens{
 		AccessToken:  t.AccessToken,
@@ -279,6 +342,10 @@ func (c *DeviceCodeClient) refresh(ctx context.Context, refreshToken string) (*s
 	nt, err := t.toTokens()
 	if err != nil {
 		return nil, err
+	}
+	// OAuth2 servers may omit refresh_token when the existing one remains valid.
+	if nt.RefreshToken == "" {
+		nt.RefreshToken = refreshToken
 	}
 	if err := c.Store.Save(ctx, nt); err != nil {
 		return nil, err

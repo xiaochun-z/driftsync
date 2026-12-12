@@ -3,10 +3,14 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+var validTenantRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 type Config struct {
 	Tenant            string `yaml:"tenant"`
@@ -55,7 +59,11 @@ func (c *Config) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0644)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	return nil
 }
 
 func FromEnvFallback() *Config {
@@ -110,6 +118,13 @@ func (c *Config) ApplyEnvOverrides() {
 }
 
 func (c *Config) Validate() error {
+	c.Tenant = strings.TrimSpace(c.Tenant)
+	if c.Tenant == "" {
+		c.Tenant = "consumers"
+	}
+	if !validTenantRe.MatchString(c.Tenant) || strings.Contains(c.Tenant, "..") {
+		return fmt.Errorf("invalid tenant %q", c.Tenant)
+	}
 	if c.ClientID == "" {
 		return fmt.Errorf("client_id is required")
 	}

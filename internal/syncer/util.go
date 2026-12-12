@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -29,10 +31,13 @@ func (s *Syncer) itemPathRel(it graph.DriveItem) string {
 	return strings.TrimPrefix(filepath.ToSlash(filepath.Join(pp, it.Name)), "/")
 }
 
+var internalConflictFileRe = regexp.MustCompile(`(?:\.(?:cloud|local))?-conflict-\d{8}(?:-\d{6})?(?:-[A-Za-z0-9]+)?(?:\.[^./]+)?$`)
+
 // isInternalConflictFile reports whether path is a conflict copy created by driftsync.
 // Conflict copies are never re-uploaded.
 func isInternalConflictFile(pathRel string) bool {
-	return strings.Contains(pathRel, "-conflict-")
+	base := path.Base(filepath.ToSlash(pathRel))
+	return internalConflictFileRe.MatchString(base)
 }
 
 // makeConflictPath returns a conflict-copy path in the same directory as localPath.
