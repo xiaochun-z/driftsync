@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,15 @@ import (
 
 	"github.com/xiaochun-z/driftsync/internal/store"
 )
+
+const maxErrorBodyBytes = 64 * 1024
+
+var errAuthRequired = errors.New("no valid token")
+
+func readLimited(r io.Reader) []byte {
+	b, _ := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
+	return b
+}
 
 // DeviceCodeClient authenticates with Microsoft identity via the device code flow
 // and injects Bearer tokens into every outgoing HTTP request.
@@ -143,10 +153,15 @@ func (c *DeviceCodeClient) AuthorizedClient(ctx context.Context) *http.Client {
 }
 
 // EnsureLogin verifies that a valid token is available, starting an interactive
-// device-code flow if not.
+// device-code flow only when no token exists or the refresh token is rejected.
+// Transient network/server errors during refresh are returned without forcing re-login.
 func (c *DeviceCodeClient) EnsureLogin(ctx context.Context) error {
-	if _, err := c.getValidToken(ctx); err == nil {
+	_, err := c.getValidToken(ctx)
+	if err == nil {
 		return nil
+	}
+	if !errors.Is(err, errAuthRequired) {
+		return err
 	}
 	log.Println("Starting device code flow...")
 	return c.deviceCodeFlow(ctx)
@@ -167,7 +182,10 @@ func (c *DeviceCodeClient) getValidToken(ctx context.Context) (*store.Tokens, er
 	}
 	t, err := c.Store.Load(ctx)
 	if err != nil {
-		return nil, errors.New("no valid token")
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errAuthRequired
+		}
+		return nil, err
 	}
 	if time.Until(t.ExpiresAt) > 2*time.Minute {
 		c.setCached(t)
@@ -175,12 +193,24 @@ func (c *DeviceCodeClient) getValidToken(ctx context.Context) (*store.Tokens, er
 	}
 	// Token exists but is near expiry — attempt silent refresh.
 	if t.RefreshToken == "" {
-		return nil, errors.New("no valid token")
+		return nil, errAuthRequired
 	}
-	if nt, err := c.refresh(ctx, t.RefreshToken); err == nil {
-		return nt, nil
+	return c.refresh(ctx, t.RefreshToken)
+}
+
+func (c *DeviceCodeClient) isAllowedVerificationURI(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
 	}
-	return nil, errors.New("no valid token")
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	if c.AuthBase != "" && strings.EqualFold(u.Scheme, "http") {
+		h := u.Hostname()
+		return h == "127.0.0.1" || h == "localhost" || h == "::1"
+	}
+	return false
 }
 
 func (c *DeviceCodeClient) deviceCodeFlow(ctx context.Context) error {
@@ -188,13 +218,19 @@ func (c *DeviceCodeClient) deviceCodeFlow(ctx context.Context) error {
 	vals.Set("client_id", c.ClientID)
 	vals.Set("scope", "offline_access Files.ReadWrite User.Read")
 
-	resp, err := c.httpClient.PostForm(c.deviceEndpoint(), vals)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.deviceEndpoint(), bytes.NewBufferString(vals.Encode()))
+	if err != nil {
+		return fmt.Errorf("build device code request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
+		b := readLimited(resp.Body)
 		return fmt.Errorf("device code http %d: %s", resp.StatusCode, string(b))
 	}
 
@@ -211,11 +247,15 @@ func (c *DeviceCodeClient) deviceCodeFlow(ctx context.Context) error {
 		return err
 	}
 
+	uri := d.VerificationURIComplete
+	if uri == "" {
+		uri = d.VerificationURI
+	}
+	if !c.isAllowedVerificationURI(uri) {
+		return fmt.Errorf("refusing untrusted verification URI %q", uri)
+	}
+
 	if c.OnDeviceCode != nil {
-		uri := d.VerificationURIComplete
-		if uri == "" {
-			uri = d.VerificationURI
-		}
 		c.OnDeviceCode(d.UserCode, uri)
 	} else {
 		if d.VerificationURIComplete != "" {
@@ -297,17 +337,17 @@ func (c *DeviceCodeClient) pollToken(ctx context.Context, deviceCode string) (*s
 		return nil, false, false, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode == 200 {
 		var t tokenResponse
-		if err := json.Unmarshal(b, &t); err != nil {
+		if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {
 			return nil, false, false, err
 		}
 		tok, err := t.toTokens()
 		return tok, err == nil, false, err
 	}
 
+	b := readLimited(resp.Body)
 	var e struct {
 		Error string `json:"error"`
 	}
@@ -339,13 +379,21 @@ func (c *DeviceCodeClient) refresh(ctx context.Context, refreshToken string) (*s
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
+		b := readLimited(resp.Body)
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(b, &e)
+		switch e.Error {
+		case "invalid_grant", "interaction_required", "invalid_client", "unauthorized_client":
+			return nil, fmt.Errorf("%w: refresh http %d: %s", errAuthRequired, resp.StatusCode, string(b))
+		}
 		return nil, fmt.Errorf("refresh http %d: %s", resp.StatusCode, string(b))
 	}
 
 	var t tokenResponse
-	if err := json.Unmarshal(b, &t); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&t); err != nil {
 		return nil, err
 	}
 	nt, err := t.toTokens()

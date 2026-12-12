@@ -33,16 +33,12 @@ func ResolveConflict(loader *Loader, path, direction string) ConflictChoice {
 	defer promptMu.Unlock()
 
 	// Pause spinner
-	wasEnabled := false
-	if loader != nil && loader.enabled {
-		wasEnabled = true
-		_ = loader.sp.Pause()
-	}
+	wasEnabled := loader != nil && loader.Pause()
 
 	defer func() {
 		// Resume spinner
-		if loader != nil && wasEnabled {
-			_ = loader.sp.Unpause()
+		if wasEnabled {
+			loader.Unpause()
 		}
 	}()
 

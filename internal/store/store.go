@@ -150,3 +150,8 @@ func (s *TokenStore) Save(ctx context.Context, t *Tokens) error {
 		a, r, t.ExpiresAt.Unix())
 	return err
 }
+
+func (s *TokenStore) Clear(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM tokens`)
+	return err
+}

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -197,5 +198,53 @@ func TestRefresh_PreservesExistingRefreshTokenWhenOmitted(t *testing.T) {
 	}
 	if stored.RefreshToken != "keep-me-refresh" {
 		t.Fatalf("stored refresh token was overwritten: got %q", stored.RefreshToken)
+	}
+}
+
+func TestEnsureLogin_TransientRefreshFailureDoesNotStartDeviceCode(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTokenStore(t)
+	if err := ts.Save(ctx, &store.Tokens{
+		AccessToken:  "expired-access",
+		RefreshToken: "valid-refresh",
+		ExpiresAt:    time.Now().Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var deviceCodeCalled atomic.Bool
+	oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "devicecode") {
+			deviceCodeCalled.Store(true)
+		}
+		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+	}))
+	defer oauthServer.Close()
+
+	client := NewDeviceCodeClient("consumers", "client-id", ts)
+	client.AuthBase = oauthServer.URL
+
+	err := client.EnsureLogin(ctx)
+	if err == nil || !strings.Contains(err.Error(), "refresh http 503") {
+		t.Fatalf("expected transient refresh 503 error, got %v", err)
+	}
+	if deviceCodeCalled.Load() {
+		t.Fatal("transient refresh error should not trigger interactive device code flow")
+	}
+}
+
+func TestDeviceCodeFlow_RejectsUntrustedVerificationURI(t *testing.T) {
+	ctx := context.Background()
+	ts := openTestTokenStore(t)
+	oauthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"device_code":"dc","user_code":"UC","verification_uri":"file:///C:/Windows/calc.exe","expires_in":60,"interval":1}`)
+	}))
+	defer oauthServer.Close()
+
+	client := NewDeviceCodeClient("consumers", "client-id", ts)
+	client.AuthBase = oauthServer.URL
+	if err := client.EnsureLogin(ctx); err == nil || !strings.Contains(err.Error(), "untrusted verification URI") {
+		t.Fatalf("expected untrusted verification URI rejection, got %v", err)
 	}
 }

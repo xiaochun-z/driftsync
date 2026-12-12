@@ -171,3 +171,34 @@ func TestExcludeSubdirDoesNotExcludeParentDir(t *testing.T) {
 	}
 }
 
+func TestAnchoredGlobRules(t *testing.T) {
+	l := FromYAML(nil, []string{"/*.tmp", "/logs/*.log", "/cache-*"})
+
+	if l.ShouldSync("root.tmp", false) {
+		t.Fatal("/*.tmp should exclude root.tmp")
+	}
+	if !l.ShouldSync("sub/nested.tmp", false) {
+		t.Fatal("/*.tmp should NOT exclude sub/nested.tmp")
+	}
+	if l.ShouldSync("logs/app.log", false) {
+		t.Fatal("/logs/*.log should exclude logs/app.log")
+	}
+	if !l.ShouldSync("logs/readme.txt", false) {
+		t.Fatal("/logs/*.log should NOT exclude logs/readme.txt")
+	}
+	if l.ShouldSync("cache-1/item.bin", false) {
+		t.Fatal("/cache-* should exclude descendants of /cache-1")
+	}
+
+	inc := FromYAML([]string{"/reports/*.pdf"}, nil)
+	if !inc.ShouldSync("reports", true) {
+		t.Fatal("/reports/*.pdf must allow traversing parent dir /reports")
+	}
+	if !inc.ShouldSync("reports/q1.pdf", false) {
+		t.Fatal("/reports/*.pdf should include reports/q1.pdf")
+	}
+	if inc.ShouldSync("reports/q1.txt", false) {
+		t.Fatal("/reports/*.pdf should NOT include reports/q1.txt")
+	}
+}
+

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick, watch } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { EventsOn, BrowserOpenURL } from '../wailsjs/runtime/runtime'
 import { GetConfig, SaveConfig, StartSync, StopSync, SelectDirectory, OpenDirectory, LocateFile, GetRemoteItems, StartOver, GetStartOverPaths, SetWorkspaceLocation, GetAppVersion } from '../wailsjs/go/main/App'
 import FolderNode from './FolderNode.vue'
@@ -25,18 +25,19 @@ const deviceCode = ref('')
 const verificationURI = ref('')
 const showAuthModal = ref(false)
 interface LogMsg {
+  id: number;
   type: string;
   text: string;
 }
 const MAX_LOG_ENTRIES = 2000
 const syncLog = ref<LogMsg[]>([])
 const logSeq = ref(0)
-const pushLog = (entry: LogMsg) => {
-  syncLog.value.push(entry)
+const pushLog = (entry: { type: string; text: string }) => {
+  logSeq.value++
+  syncLog.value.push({ id: logSeq.value, ...entry })
   if (syncLog.value.length > MAX_LOG_ENTRIES) {
     syncLog.value.splice(0, syncLog.value.length - MAX_LOG_ENTRIES)
   }
-  logSeq.value++
 }
 const isCopied = ref(false)
 
@@ -140,6 +141,8 @@ const loadConfig = async () => {
   }
 }
 
+const eventOffs: Array<() => void> = []
+
 onMounted(async () => {
   try {
     appVersion.value = await GetAppVersion()
@@ -147,20 +150,20 @@ onMounted(async () => {
     console.error(e)
   }
 
-  EventsOn("deviceCode", (data: any) => {
+  eventOffs.push(EventsOn("deviceCode", (data: any) => {
     deviceCode.value = data.userCode
     verificationURI.value = data.verificationURI
     showAuthModal.value = true
-  })
+  }))
 
-  EventsOn("loginSuccess", () => {
+  eventOffs.push(EventsOn("loginSuccess", () => {
     showAuthModal.value = false
     pushLog({ type: 'info', text: "Login successful." })
-  })
+  }))
 
   await loadConfig()
 
-  EventsOn("syncEvent", (msg: string) => {
+  eventOffs.push(EventsOn("syncEvent", (msg: string) => {
     let t = 'info'
     let ttext = msg
     if (msg.startsWith('[DOWNLOAD]')) {
@@ -174,14 +177,14 @@ onMounted(async () => {
       ttext = msg.replace(/^\[(?:DELETE|CLEANUP)[^\]]*\]\s*/, '')
     }
     pushLog({ type: t, text: ttext })
-  })
+  }))
 
-  EventsOn("syncStarted", () => {
+  eventOffs.push(EventsOn("syncStarted", () => {
     isSyncing.value = true
     pushLog({ type: 'info', text: "Sync started..." })
-  })
+  }))
 
-  EventsOn("syncCompleted", () => {
+  eventOffs.push(EventsOn("syncCompleted", () => {
     isSyncing.value = false
     pushLog({ type: 'info', text: "Sync completed." })
     // Invalidate the frontend tree cache to reflect deleted/added files
@@ -189,7 +192,16 @@ onMounted(async () => {
     if (currentTab.value === 'settings' || currentTab.value === 'setup') {
       loadWizardNodes()
     }
-  })
+  }))
+})
+
+onUnmounted(() => {
+  for (const off of eventOffs) {
+    if (typeof off === 'function') {
+      off()
+    }
+  }
+  eventOffs.length = 0
 })
 
 const mergeExcludeRules = (existing: string[] | undefined, treeRules: string[]): string[] => {
@@ -325,7 +337,8 @@ const locateDb = async () => {
 const startSync = async () => {
   if (isSyncing.value) return
   if (localStorage.getItem('driftsync_setup_done') !== 'true') {
-    syncLog.value = [{ type: 'info', text: "Authenticating and fetching remote directories..." }]
+    syncLog.value = []
+    pushLog({ type: 'info', text: "Authenticating and fetching remote directories..." })
     isSyncing.value = true
     try {
       await loadWizardNodes(true)
@@ -360,7 +373,7 @@ const stopSync = async () => {
 }
 
 const openBrowser = () => {
-  if (verificationURI.value) {
+  if (verificationURI.value && /^https:\/\//i.test(verificationURI.value)) {
     BrowserOpenURL(verificationURI.value)
   }
 }
@@ -444,7 +457,7 @@ const closeAuthModal = async () => {
             </div>
             <div ref="logContainer" @scroll="handleLogScroll" class="flex-1 bg-slate-900/50 rounded-xl border border-slate-800/80 p-3 font-mono text-[11px] text-slate-400 overflow-y-auto shadow-inner custom-scrollbar relative backdrop-blur-sm">
               <div v-if="syncLog.length === 0" class="text-slate-600 italic absolute inset-0 flex items-center justify-center">Ready to sync</div>
-              <div v-for="(log, i) in syncLog" :key="i" class="py-1.5 border-b border-slate-800/30 last:border-0 leading-relaxed break-words flex items-start gap-2.5" :class="{'text-emerald-400/90': log.type==='U', 'text-blue-400/90': log.type==='D', 'text-red-400/90': log.type==='X', 'text-slate-400': log.type==='info'}">
+              <div v-for="log in syncLog" :key="log.id" class="py-1.5 border-b border-slate-800/30 last:border-0 leading-relaxed break-words flex items-start gap-2.5" :class="{'text-emerald-400/90': log.type==='U', 'text-blue-400/90': log.type==='D', 'text-red-400/90': log.type==='X', 'text-slate-400': log.type==='info'}">
                 <div v-if="log.type !== 'info'" class="w-[18px] h-[18px] shrink-0 flex items-center justify-center rounded bg-slate-800/80 border border-slate-700/50 mt-[2px] text-[9px] font-bold shadow-sm">
                   {{ log.type }}
                 </div>

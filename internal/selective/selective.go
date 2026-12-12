@@ -6,6 +6,7 @@ package selective
 import (
 	"bufio"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -157,9 +158,28 @@ func (l *List) matchInclude(p string) bool {
 	return false
 }
 
+// matchAnchoredGlob reports whether pClean or any of its ancestor paths matches
+// an anchored glob rule (e.g. "/*.tmp", "/logs/*.log", "/cache-*").
+func matchAnchoredGlob(pClean, ruleClean string) bool {
+	if ok, _ := path.Match(ruleClean, pClean); ok {
+		return true
+	}
+	for cur := path.Dir(pClean); cur != "/" && cur != "."; cur = path.Dir(cur) {
+		if ok, _ := path.Match(ruleClean, cur); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // prefixMatchExclude matches if p is equal to or a subpath of rule.
 // Ancestor directories of rule must NOT be excluded.
 func prefixMatchExclude(p, rule string) bool {
+	if strings.ContainsAny(rule, "*?") {
+		pClean := strings.TrimSuffix(p, "/")
+		ruleClean := strings.TrimSuffix(rule, "/")
+		return matchAnchoredGlob(pClean, ruleClean)
+	}
 	if !strings.HasSuffix(p, "/") {
 		p += "/"
 	}
@@ -172,6 +192,26 @@ func prefixMatchExclude(p, rule string) bool {
 // prefixMatchInclude matches if p is equal to, a subpath of, or an ancestor of rule
 // (allowing directory traversal to reach included sub-items).
 func prefixMatchInclude(p, rule string) bool {
+	if strings.ContainsAny(rule, "*?") {
+		pClean := strings.TrimSuffix(p, "/")
+		ruleClean := strings.TrimSuffix(rule, "/")
+		if matchAnchoredGlob(pClean, ruleClean) {
+			return true
+		}
+		// Allow ancestor directories of the literal prefix before the first wildcard.
+		idx := strings.IndexAny(ruleClean, "*?")
+		staticDir := path.Dir(ruleClean[:idx])
+		if staticDir == "." {
+			staticDir = "/"
+		}
+		if !strings.HasSuffix(p, "/") {
+			p += "/"
+		}
+		if !strings.HasSuffix(staticDir, "/") {
+			staticDir += "/"
+		}
+		return strings.HasPrefix(staticDir, p)
+	}
 	if !strings.HasSuffix(p, "/") {
 		p += "/"
 	}

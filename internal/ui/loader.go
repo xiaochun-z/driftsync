@@ -3,12 +3,14 @@ package ui
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/theckman/yacspin"
 )
 
 type Loader struct {
+	mu      sync.Mutex
 	sp      *yacspin.Spinner
 	enabled bool
 }
@@ -54,8 +56,40 @@ func Start(interval time.Duration) *Loader {
 	return l
 }
 
+// Pause temporarily pauses the spinner if active and reports whether it was running.
+func (l *Loader) Pause() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.enabled || l.sp == nil {
+		return false
+	}
+	_ = l.sp.Pause()
+	return true
+}
+
+// Unpause resumes the spinner if it is still enabled.
+func (l *Loader) Unpause() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.enabled || l.sp == nil {
+		return
+	}
+	_ = l.sp.Unpause()
+}
+
 // Stop: 停止 spinner，并可选输出一行最终信息
 func (l *Loader) Stop(finalLine string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if !l.enabled || l.sp == nil {
 		return
 	}
@@ -65,7 +99,7 @@ func (l *Loader) Stop(finalLine string) {
 		l.sp.StopMessage(finalLine)
 	}
 
-		// Stop 会处理好清理/刷新行
+	// Stop 会处理好清理/刷新行
 	_ = l.sp.Stop()
 	l.enabled = false
 

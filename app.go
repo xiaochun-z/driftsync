@@ -301,7 +301,12 @@ func (a *App) SaveConfig(cfg *config.Config) error {
 		return err
 	}
 
-	if oldCfg != nil && syncRulesKey(oldCfg.Sync) != syncRulesKey(cfg.Sync) {
+	rulesChanged := oldCfg != nil && (syncRulesKey(oldCfg.Sync) != syncRulesKey(cfg.Sync) ||
+		strings.TrimSpace(oldCfg.SyncListPath) != strings.TrimSpace(cfg.SyncListPath))
+	authChanged := oldCfg != nil && (strings.TrimSpace(oldCfg.Tenant) != strings.TrimSpace(cfg.Tenant) ||
+		strings.TrimSpace(oldCfg.ClientID) != strings.TrimSpace(cfg.ClientID))
+
+	if rulesChanged || authChanged {
 		db, err := a.acquireDB(getDBPath())
 		if err == nil {
 			ctx := a.ctx
@@ -309,6 +314,13 @@ func (a *App) SaveConfig(cfg *config.Config) error {
 				ctx = context.Background()
 			}
 			_ = store.SetMeta(ctx, db, "delta_link", "")
+			if authChanged {
+				_ = store.NewTokenStore(db).Clear(ctx)
+				a.stateMu.Lock()
+				a.sharedAuth = nil
+				a.sharedAuthKey = ""
+				a.stateMu.Unlock()
+			}
 		}
 	}
 

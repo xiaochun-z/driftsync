@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xiaochun-z/driftsync/internal/config"
+	"github.com/xiaochun-z/driftsync/internal/store"
 )
 
 func TestRemoveLocalDataPreservesState(t *testing.T) {
@@ -339,5 +342,59 @@ func TestAcquireDBAndAuthReusesSingleInstance(t *testing.T) {
 	}
 	if auth1 != auth2 {
 		t.Fatal("expected shared *auth.DeviceCodeClient instance to be reused")
+	}
+}
+
+func TestSaveConfigResetsTokensAndDeltaOnAuthChange(t *testing.T) {
+	sandbox := t.TempDir()
+	home := filepath.Join(sandbox, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", filepath.Join(sandbox, "appdata"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(sandbox, "xdg"))
+
+	ws := filepath.Join(sandbox, "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	defer a.closeSharedState()
+	if err := a.SetWorkspaceLocation(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	syncDir := filepath.Join(sandbox, "sync")
+	initial := &config.Config{Tenant: "consumers", ClientID: "client-1", LocalPath: syncDir}
+	if err := initial.Save(getConfigPath()); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	db, err := a.acquireDB(getDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMeta(ctx, db, "delta_link", "https://graph.microsoft.com/v1.0/delta-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.NewTokenStore(db).Save(ctx, &store.Tokens{
+		AccessToken: "old-a", RefreshToken: "old-r", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Change Tenant -> must clear both delta_link and stored OAuth tokens.
+	updated := &config.Config{Tenant: "organizations", ClientID: "client-1", LocalPath: syncDir}
+	if err := a.SaveConfig(updated); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if link, err := store.GetMeta(ctx, db, "delta_link"); err != nil || link != "" {
+		t.Fatalf("expected delta_link to be cleared, got %q %v", link, err)
+	}
+	if _, err := store.NewTokenStore(db).Load(ctx); err == nil {
+		t.Fatal("expected stored OAuth tokens to be cleared when Tenant changed")
 	}
 }

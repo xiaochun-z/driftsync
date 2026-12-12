@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+const maxErrorBodyBytes = 64 * 1024
+
+func readErrorBody(r io.Reader) string {
+	b, _ := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
+	return string(b)
+}
+
 type Client struct {
 	HTTP *http.Client
 	// UploadHTTP must not inject Graph authorization into preauthenticated URLs.
@@ -199,8 +206,7 @@ func (c *Client) RootDelta(ctx context.Context, deltaLink string) (*DeltaRespons
 		return nil, &DeltaGoneError{}
 	}
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("delta http %d: %s", resp.StatusCode, string(b))
+		return nil, fmt.Errorf("delta http %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 	var d DeltaResponse
 	if err := json.NewDecoder(resp.Body).Decode(&d); err != nil {
@@ -242,8 +248,7 @@ func (c *Client) GetItemByPath(ctx context.Context, relPath string) (*DriveItem,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("get item by path http %d: %s", resp.StatusCode, string(b))
+		return nil, fmt.Errorf("get item by path http %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 	var it DriveItem
 	if err := json.NewDecoder(resp.Body).Decode(&it); err != nil {
@@ -278,9 +283,9 @@ func (c *Client) ListChildren(ctx context.Context, relPath string) ([]DriveItem,
 		}
 
 		if resp.StatusCode != 200 {
-			b, _ := io.ReadAll(resp.Body)
+			b := readErrorBody(resp.Body)
 			resp.Body.Close()
-			return nil, fmt.Errorf("list children http %d: %s", resp.StatusCode, string(b))
+			return nil, fmt.Errorf("list children http %d: %s", resp.StatusCode, b)
 		}
 
 		var page struct {
@@ -337,8 +342,7 @@ func (c *Client) deleteURL(ctx context.Context, u, ifMatch string) error {
 	if resp.StatusCode == 204 || resp.StatusCode == 404 || resp.StatusCode == 200 {
 		return nil
 	}
-	b, _ := io.ReadAll(resp.Body)
-	return fmt.Errorf("delete http %d: %s", resp.StatusCode, string(b))
+	return fmt.Errorf("delete http %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 }
 
 func (c *Client) DownloadTo(ctx context.Context, itemID, destPath string) error {
@@ -361,8 +365,7 @@ func (c *Client) DownloadToChecked(ctx context.Context, itemID, destPath, expect
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("item meta http %d: %s", resp.StatusCode, string(b))
+		return fmt.Errorf("item meta http %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 	var meta map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
@@ -389,8 +392,7 @@ func (c *Client) DownloadToChecked(ctx context.Context, itemID, destPath, expect
 	}
 	defer resp2.Body.Close()
 	if resp2.StatusCode != 200 {
-		b, _ := io.ReadAll(resp2.Body)
-		return fmt.Errorf("download http %d: %s", resp2.StatusCode, string(b))
+		return fmt.Errorf("download http %d: %s", resp2.StatusCode, readErrorBody(resp2.Body))
 	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return err
@@ -561,18 +563,18 @@ func (c *Client) uploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 		// 412 Precondition Failed -> Do NOT retry (it's a logic conflict)
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			nextDelay = retryDelay(resp, attempt)
-			b, _ := io.ReadAll(resp.Body)
+			b := readErrorBody(resp.Body)
 			resp.Body.Close()
 			f.Close()
-			lastErr = fmt.Errorf("upload http %d: %s", resp.StatusCode, string(b))
+			lastErr = fmt.Errorf("upload http %d: %s", resp.StatusCode, b)
 			continue
 		}
 
 		if resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(resp.Body)
+			b := readErrorBody(resp.Body)
 			resp.Body.Close()
 			f.Close()
-			return nil, fmt.Errorf("upload http %d: %s", resp.StatusCode, string(b))
+			return nil, fmt.Errorf("upload http %d: %s", resp.StatusCode, b)
 		}
 
 		var it DriveItem
@@ -661,7 +663,7 @@ func (c *Client) uploadLarge(ctx context.Context, relPath, localPath, ifMatch, c
 			status = 0
 			if resp != nil {
 				status = resp.StatusCode
-				body, err = io.ReadAll(resp.Body)
+				body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 				resp.Body.Close()
 				if requestErr == nil {
 					requestErr = err
@@ -825,8 +827,7 @@ func (c *Client) createUploadSession(ctx context.Context, safePath, ifMatch, con
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("createUploadSession http %d: %s", resp.StatusCode, string(b))
+		return "", fmt.Errorf("createUploadSession http %d: %s", resp.StatusCode, readErrorBody(resp.Body))
 	}
 	var out struct {
 		UploadURL string `json:"uploadUrl"`
