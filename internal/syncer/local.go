@@ -130,13 +130,37 @@ func (s *Syncer) localDetectAndDeleteCloud(ctx context.Context) error {
 			continue
 		}
 
-		if err := s.g.DeleteByPath(ctx, "/"+rel); err != nil {
+		dbOld, err := store.GetByPathFull(ctx, s.db, rel)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("load tracked item for cloud delete %s: %w", rel, err)
+		}
+
+		if dbOld.ID != "" {
+			err = s.g.DeleteByID(ctx, dbOld.ID, dbOld.ETag)
+		} else {
+			err = s.g.DeleteByPath(ctx, "/"+rel)
+		}
+		if err != nil {
+			if isUploadConflict(err) {
+				// Cloud item changed since our last sync (412 Precondition Failed).
+				// Preserve the newer cloud version; Phase 2 cloudDelta will pull it down.
+				log.Printf("[CONFLICT] Skipping cloud delete for %s: cloud version changed (%v).", rel, err)
+				continue
+			}
 			log.Printf("cloud delete FAIL %s: %v", rel, err)
 			continue
 		}
 		s.trackChange("delete (local→cloud)", rel, 0)
 		s.dbMu.Lock()
-		delErr := store.DeleteByPath(ctx, s.db, rel)
+		var delErr error
+		if dbOld.ID != "" {
+			delErr = store.DeleteByID(ctx, s.db, dbOld.ID)
+		} else {
+			delErr = store.DeleteByPath(ctx, s.db, rel)
+		}
 		s.dbMu.Unlock()
 		if delErr != nil {
 			return fmt.Errorf("db delete after cloud delete %s: %w", rel, delErr)
@@ -246,7 +270,13 @@ func (s *Syncer) uploadWorker(ctx context.Context, e scan.Entry) error {
 		etagToUse = dbOld.ETag
 	}
 
-	doUpload := func(targetRel, ifMatch string) (*graph.DriveItem, error) {
+	doUpload := func(targetRel, ifMatch string, createOnly bool) (*graph.DriveItem, error) {
+		if createOnly {
+			if e.Size <= smallFileThreshold {
+				return s.g.UploadSmallCreate(ctx, targetRel, lp)
+			}
+			return s.g.UploadLargeCreate(ctx, targetRel, lp, s.cfg.UploadChunkMB, s.cfg.UploadParallel)
+		}
 		if e.Size <= smallFileThreshold {
 			return s.g.UploadSmall(ctx, targetRel, lp, ifMatch)
 		}
@@ -254,38 +284,33 @@ func (s *Syncer) uploadWorker(ctx context.Context, e scan.Entry) error {
 	}
 
 	rel := "/" + e.PathRel
-	uploadedRel := e.PathRel
-	it, err := doUpload(rel, etagToUse)
+	createOnly := dbOld == nil
+	it, err := doUpload(rel, etagToUse, createOnly)
 
-	if err != nil && strings.Contains(err.Error(), "http 412") {
+	if isUploadConflict(err) {
 		choice := ui.KeepBoth
-		if s.cfg.Interactive {
+		if s.resolveConflict != nil {
+			choice = s.resolveConflict(e.PathRel, "Upload")
+		} else if s.cfg.Interactive {
 			choice = ui.ResolveConflict(s.loader, e.PathRel, "Upload")
 		}
 		switch choice {
 		case ui.UseCloud:
 			log.Printf("CONFLICT [Revert to Cloud]: %s", e.PathRel)
-			s.dbMu.Lock()
-			_ = store.DeleteByPath(ctx, s.db, e.PathRel)
-			s.dbMu.Unlock()
-			return nil
+			return s.revertLocalToCloud(ctx, rel, e.PathRel, lp)
 		case ui.UseLocal:
 			log.Printf("CONFLICT [Force Overwrite Cloud]: %s", e.PathRel)
-			it, err = doUpload(rel, "*")
+			it, err = doUpload(rel, "*", false)
 		case ui.KeepBoth:
 			conflictRel := "/" + makeConflictName(e.PathRel, "local")
 			log.Printf("CONFLICT [Keep Both]: uploading as %s", conflictRel)
-			it, err = doUpload(conflictRel, "")
-			if err == nil {
-				// The uploaded copy has a different cloud ID and path. Never
-				// attach that ID to the original local path: a later delta for
-				// the copy would then untrack the original and allow an overwrite.
-				if dbOld == nil {
-					return fmt.Errorf("conflict copy saved at %s; original item has no tracking record", conflictRel)
-				}
-				uploadedRel = strings.TrimPrefix(conflictRel, "/")
-				it = &graph.DriveItem{ID: dbOld.ID, ETag: dbOld.ETag, Size: e.Size}
+			if _, upErr := doUpload(conflictRel, "", false); upErr != nil {
+				return upErr
 			}
+			// Keep the original item's DB tracking record untouched so we neither
+			// hijack its ID nor claim the cloud holds our local hash.
+			s.trackChange("upload", strings.TrimPrefix(conflictRel, "/"), e.Size)
+			return nil
 		}
 	}
 	if err != nil {
@@ -309,6 +334,52 @@ func (s *Syncer) uploadWorker(ctx context.Context, e scan.Entry) error {
 		return err
 	}
 
-	s.trackChange("upload", uploadedRel, e.Size)
+	s.trackChange("upload", e.PathRel, e.Size)
+	return nil
+}
+
+func isUploadConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "http 412") || strings.Contains(msg, "http 409")
+}
+
+// revertLocalToCloud downloads the current cloud version of rel over lp and
+// updates the DB tracking record so subsequent syncs do not overwrite the cloud.
+func (s *Syncer) revertLocalToCloud(ctx context.Context, rel, pathRel, lp string) error {
+	cloudItem, err := s.g.GetItemByPath(ctx, rel)
+	if err != nil {
+		return fmt.Errorf("fetch cloud item for revert %s: %w", pathRel, err)
+	}
+	expectedSHA := ""
+	if cloudItem.File != nil && cloudItem.File.Hashes != nil {
+		expectedSHA = strings.ToLower(cloudItem.File.Hashes.Sha256Hash)
+	}
+	if err := s.g.DownloadToChecked(ctx, cloudItem.ID, lp, expectedSHA, nil); err != nil {
+		return fmt.Errorf("download cloud version for revert %s: %w", pathRel, err)
+	}
+	newHash, err := scan.HashFile(lp)
+	if err != nil {
+		return err
+	}
+	var mtime int64
+	if mt, err := time.Parse(time.RFC3339, cloudItem.LastModifiedDateTime); err == nil && !mt.IsZero() {
+		_ = os.Chtimes(lp, mt, mt)
+		mtime = mt.Unix()
+	} else if fi, err := os.Stat(lp); err == nil {
+		mtime = fi.ModTime().Unix()
+	}
+	s.dbMu.Lock()
+	err = store.UpsertItem(ctx, s.db, store.Item{
+		ID: cloudItem.ID, PathRel: pathRel, ETag: cloudItem.ETag, Size: cloudItem.Size, Mtime: mtime,
+		Shasum: newHash, LastSrc: "cloud", LastSync: time.Now().Unix(),
+	})
+	s.dbMu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.trackChange("download", pathRel, cloudItem.Size)
 	return nil
 }

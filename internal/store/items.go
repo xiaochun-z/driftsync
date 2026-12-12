@@ -83,3 +83,8 @@ func DeleteByPath(ctx context.Context, db *sql.DB, pathRel string) error {
 	_, err := db.ExecContext(ctx, `DELETE FROM items WHERE path_rel = ?`, pathRel)
 	return err
 }
+
+func DeleteByID(ctx context.Context, db *sql.DB, id string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, id)
+	return err
+}

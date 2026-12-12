@@ -18,12 +18,13 @@ import (
 )
 
 type deltaPlan struct {
-	items    []graph.DriveItem
-	paths    map[string]string
-	nodes    map[string]store.RemoteNode
-	deleted  []string
-	oldPaths map[string]store.Item
-	oldDirs  []string
+	items          []graph.DriveItem
+	paths          map[string]string
+	nodes          map[string]store.RemoteNode
+	deleted        []string
+	oldPaths       map[string]store.Item
+	oldDirs        []string
+	caseRenameDirs [][2]string
 }
 
 func remoteNode(it graph.DriveItem) store.RemoteNode {
@@ -166,7 +167,11 @@ func (s *Syncer) planDelta(ctx context.Context, items []graph.DriveItem, increme
 				return nil, err
 			}
 			if old != "" && old != current {
-				p.oldDirs = append(p.oldDirs, old)
+				if strings.EqualFold(old, current) {
+					p.caseRenameDirs = append(p.caseRenameDirs, [2]string{old, current})
+				} else {
+					p.oldDirs = append(p.oldDirs, old)
+				}
 				// Empty descendant directories are omitted from rename deltas too.
 				if _, returned := last[id]; !returned && incremental {
 					p.items = append(p.items, graph.DriveItem{ID: id, Name: n.Name, Folder: &graph.DriveItemFolder{}})
@@ -243,21 +248,47 @@ func (s *Syncer) planDelta(ctx context.Context, items []graph.DriveItem, increme
 	return p, nil
 }
 
+func (s *Syncer) applyCaseRenameDirs(p *deltaPlan) error {
+	if len(p.caseRenameDirs) == 0 {
+		return nil
+	}
+	// Rename shallowest ancestors first so nested paths stay valid.
+	sort.SliceStable(p.caseRenameDirs, func(i, j int) bool {
+		return len(p.caseRenameDirs[i][0]) < len(p.caseRenameDirs[j][0])
+	})
+	for _, pair := range p.caseRenameDirs {
+		oldLP := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(pair[0]))
+		newLP := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(pair[1]))
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, oldLP); err != nil {
+			return err
+		}
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, newLP); err != nil {
+			return err
+		}
+		if isSameLocalFile(oldLP, newLP) {
+			if err := renameCaseOnly(oldLP, newLP); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Syncer) cleanupRenamedPaths(ctx context.Context, p *deltaPlan) error {
 	occupied := map[string]bool{}
 	for _, it := range p.items {
 		if it.Deleted == nil {
-			occupied[p.paths[it.ID]] = true
+			occupied[pathKey(p.paths[it.ID])] = true
 		}
 	}
 	var dirs []string
 	for _, rel := range p.oldDirs {
-		if !occupied[rel] {
+		if !occupied[pathKey(rel)] {
 			dirs = append(dirs, filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel)))
 		}
 	}
 	for id, old := range p.oldPaths {
-		if occupied[old.PathRel] {
+		if occupied[pathKey(old.PathRel)] {
 			continue
 		}
 		// Do not remove excluded or conflict-only files that were not committed.
@@ -272,6 +303,12 @@ func (s *Syncer) cleanupRenamedPaths(ctx context.Context, p *deltaPlan) error {
 			continue
 		}
 		lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(old.PathRel))
+		newPath := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(current.PathRel))
+		// Defense-in-depth for case-insensitive volumes (including mounted FS on Linux):
+		// never trash the file if old and new paths resolve to the same physical entry.
+		if isSameLocalFile(lp, newPath) {
+			continue
+		}
 		h, err := scan.HashFile(lp)
 		if os.IsNotExist(err) {
 			continue
@@ -280,7 +317,6 @@ func (s *Syncer) cleanupRenamedPaths(ctx context.Context, p *deltaPlan) error {
 			return err
 		}
 		if h != old.Shasum {
-			newPath := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(current.PathRel))
 			if err := os.Rename(lp, makeConflictPath(newPath, "local")); err != nil {
 				return err
 			}

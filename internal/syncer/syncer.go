@@ -60,6 +60,9 @@ type Syncer struct {
 	// OnSyncEvent is an optional callback fired when a file is successfully synced.
 	OnSyncEvent func(action, rel string)
 
+	// resolveConflict overrides conflict resolution in tests.
+	resolveConflict func(path, direction string) ui.ConflictChoice
+
 	uploaded   []string
 	downloaded []string
 	deleted    []string

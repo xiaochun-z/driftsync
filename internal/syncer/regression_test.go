@@ -18,6 +18,7 @@ import (
 	"github.com/xiaochun-z/driftsync/internal/graph"
 	"github.com/xiaochun-z/driftsync/internal/scan"
 	"github.com/xiaochun-z/driftsync/internal/store"
+	"github.com/xiaochun-z/driftsync/internal/ui"
 )
 
 func regressionSyncer(t *testing.T, handler http.HandlerFunc) *Syncer {
@@ -582,4 +583,392 @@ func TestSwitchRootDoesNotPropagateOldDeletions(t *testing.T) {
 	if deletes.Load() != 0 {
 		t.Fatal("new root deleted old cloud files")
 	}
+}
+
+func TestCaseOnlyCloudRenamePreservesFileAndDoesNotDeleteCloud(t *testing.T) {
+	ctx := context.Background()
+	var base string
+	var deletes atomic.Int32
+	s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			deletes.Add(1)
+			w.WriteHeader(204)
+		case r.URL.Path == "/me/drive/root/delta":
+			fmt.Fprintf(w, `{"value":[{"id":"f","name":"report.txt","size":5,"eTag":"e1","file":{}}],"@odata.deltaLink":%q}`, base+"/renamed")
+		case r.URL.Path == "/renamed":
+			fmt.Fprintf(w, `{"value":[{"id":"f","name":"Report.txt","size":5,"eTag":"e1","file":{}}],"@odata.deltaLink":%q}`, base+"/done")
+		case r.URL.Path == "/done":
+			fmt.Fprintf(w, `{"value":[],"@odata.deltaLink":%q}`, base+"/done")
+		case r.URL.Path == "/me/drive/items/f":
+			fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/bytes")
+		case r.URL.Path == "/bytes":
+			fmt.Fprint(w, "hello")
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 400)
+		}
+	})
+	base = s.g.Base
+	s.cfg.DownloadFromCloud = true
+	s.cfg.UploadFromLocal = true
+
+	// Sync 1: download report.txt
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	// Sync 2: cloud renames report.txt -> Report.txt (case-only)
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(s.cfg.LocalPath, "Report.txt")); err != nil || string(data) != "hello" {
+		t.Fatalf("case-only renamed file missing or damaged: %q %v", data, err)
+	}
+	if it, err := store.GetByID(ctx, s.db, "f"); err != nil || it.PathRel != "Report.txt" {
+		t.Fatalf("expected DB path Report.txt, got %+v %v", it, err)
+	}
+	// Sync 3: must NOT treat Report.txt as missing locally and delete it from cloud.
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if deletes.Load() != 0 {
+		t.Fatalf("case-only rename triggered %d cloud delete(s)", deletes.Load())
+	}
+}
+
+func TestCaseOnlyCloudFolderRenamePreservesChildren(t *testing.T) {
+	ctx := context.Background()
+	var base string
+	var deletes atomic.Int32
+	s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			deletes.Add(1)
+			w.WriteHeader(204)
+		case r.URL.Path == "/me/drive/root/delta":
+			fmt.Fprintf(w, `{"value":[{"id":"r","name":"drive","folder":{},"root":{}},{"id":"d","name":"docs","folder":{},"parentReference":{"id":"r"}},{"id":"f","name":"a.txt","size":3,"eTag":"e1","file":{},"parentReference":{"id":"d"}}],"@odata.deltaLink":%q}`, base+"/renamed")
+		case r.URL.Path == "/renamed":
+			fmt.Fprintf(w, `{"value":[{"id":"d","name":"Docs","folder":{},"parentReference":{"id":"r"}},{"id":"f","name":"A.txt","size":3,"eTag":"e1","file":{},"parentReference":{"id":"d"}}],"@odata.deltaLink":%q}`, base+"/done")
+		case r.URL.Path == "/done":
+			fmt.Fprintf(w, `{"value":[],"@odata.deltaLink":%q}`, base+"/done")
+		case r.URL.Path == "/me/drive/items/f":
+			fmt.Fprintf(w, `{"id":"f","name":"a.txt","size":3,"eTag":"e1","file":{},"parentReference":{"id":"d"},"@microsoft.graph.downloadUrl":%q}`, base+"/bytes")
+		case r.URL.Path == "/bytes":
+			fmt.Fprint(w, "abc")
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 400)
+		}
+	})
+	base = s.g.Base
+	s.cfg.DownloadFromCloud = true
+	s.cfg.UploadFromLocal = true
+
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 1: %v", err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 2: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(s.cfg.LocalPath, "Docs", "A.txt")); err != nil || string(data) != "abc" {
+		t.Fatalf("child lost after case-only folder+file rename: %q %v", data, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(s.cfg.LocalPath, "Docs"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "A.txt" {
+		t.Fatalf("expected on-disk filename A.txt, got %v %v", entries, err)
+	}
+	if it, err := store.GetByID(ctx, s.db, "f"); err != nil || it.PathRel != "Docs/A.txt" {
+		t.Fatalf("expected DB path Docs/A.txt, got %+v %v", it, err)
+	}
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync 3: %v", err)
+	}
+	if deletes.Load() != 0 {
+		t.Fatalf("case-only folder rename triggered %d cloud delete(s)", deletes.Load())
+	}
+}
+
+func TestDeltaDeleteAndRecreateSamePathAndTypeChange(t *testing.T) {
+	t.Run("delete file and create folder at same path", func(t *testing.T) {
+		ctx := context.Background()
+		var base string
+		s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/me/drive/root/delta":
+				fmt.Fprintf(w, `{"value":[{"id":"f1","name":"item","size":3,"eTag":"e1","file":{}}],"@odata.deltaLink":%q}`, base+"/replace")
+			case "/replace":
+				fmt.Fprintf(w, `{"value":[{"id":"f1","deleted":{"state":"deleted"}},{"id":"d2","name":"item","folder":{}}],"@odata.deltaLink":%q}`, base+"/done")
+			case "/me/drive/items/f1":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/bytes")
+			case "/bytes":
+				fmt.Fprint(w, "old")
+			default:
+				http.Error(w, "unexpected "+r.URL.Path, 400)
+			}
+		})
+		base = s.g.Base
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("initial delta: %v", err)
+		}
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("file->folder delta failed: %v", err)
+		}
+		info, err := os.Stat(filepath.Join(s.cfg.LocalPath, "item"))
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected directory at item, got %v %v", info, err)
+		}
+	})
+
+	t.Run("delete folder and create file at same path", func(t *testing.T) {
+		ctx := context.Background()
+		var base string
+		s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/me/drive/root/delta":
+				fmt.Fprintf(w, `{"value":[{"id":"r","name":"drive","folder":{},"root":{}},{"id":"d1","name":"box","folder":{},"parentReference":{"id":"r"}},{"id":"f1","name":"a.txt","size":3,"eTag":"e1","file":{},"parentReference":{"id":"d1"}}],"@odata.deltaLink":%q}`, base+"/replace")
+			case "/replace":
+				fmt.Fprintf(w, `{"value":[{"id":"d1","deleted":{"state":"deleted"}},{"id":"f1","deleted":{"state":"deleted"}},{"id":"f2","name":"box","size":3,"eTag":"e2","file":{},"parentReference":{"id":"r"}}],"@odata.deltaLink":%q}`, base+"/done")
+			case "/me/drive/items/f1":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/old")
+			case "/me/drive/items/f2":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/new")
+			case "/old":
+				fmt.Fprint(w, "old")
+			case "/new":
+				fmt.Fprint(w, "new")
+			default:
+				http.Error(w, "unexpected "+r.URL.Path, 400)
+			}
+		})
+		base = s.g.Base
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("initial delta: %v", err)
+		}
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("folder->file delta failed: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(s.cfg.LocalPath, "box"))
+		if err != nil || string(data) != "new" {
+			t.Fatalf("expected new file at box, got %q %v", data, err)
+		}
+		if it, err := store.GetByID(ctx, s.db, "f2"); err != nil || it.PathRel != "box" {
+			t.Fatalf("new file f2 not tracked in DB: %+v %v", it, err)
+		}
+	})
+
+	t.Run("delete file and recreate file with new ID preserves new DB tracking", func(t *testing.T) {
+		ctx := context.Background()
+		var base string
+		s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/me/drive/root/delta":
+				fmt.Fprintf(w, `{"value":[{"id":"id1","name":"dup.txt","size":3,"eTag":"e1","file":{}}],"@odata.deltaLink":%q}`, base+"/replace")
+			case "/replace":
+				fmt.Fprintf(w, `{"value":[{"id":"id2","name":"dup.txt","size":3,"eTag":"e2","file":{}},{"id":"id1","deleted":{"state":"deleted"}}],"@odata.deltaLink":%q}`, base+"/done")
+			case "/me/drive/items/id1":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/v1")
+			case "/me/drive/items/id2":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/v2")
+			case "/v1":
+				fmt.Fprint(w, "vv1")
+			case "/v2":
+				fmt.Fprint(w, "vv2")
+			default:
+				http.Error(w, "unexpected "+r.URL.Path, 400)
+			}
+		})
+		base = s.g.Base
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("initial delta: %v", err)
+		}
+		if err := s.cloudDelta(ctx); err != nil {
+			t.Fatalf("recreate delta failed: %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(s.cfg.LocalPath, "dup.txt"))
+		if err != nil || string(data) != "vv2" {
+			t.Fatalf("expected vv2, got %q %v", data, err)
+		}
+		it, err := store.GetByPathFull(ctx, s.db, "dup.txt")
+		if err != nil || it.ID != "id2" || it.ETag != "e2" {
+			t.Fatalf("new file DB record lost or corrupted: %+v %v", it, err)
+		}
+	})
+}
+
+func TestLocalDeleteUsesIDAndIfMatchAndPreservesNewerCloudVersion(t *testing.T) {
+	ctx := context.Background()
+	var base string
+	var gotDeletePath, gotIfMatch string
+	s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodDelete:
+			gotDeletePath = r.URL.Path
+			gotIfMatch = r.Header.Get("If-Match")
+			// Cloud version changed to v2, so deleting with If-Match: v1 fails with 412.
+			http.Error(w, "etag mismatch", http.StatusPreconditionFailed)
+		case r.URL.Path == "/delta1":
+			fmt.Fprintf(w, `{"value":[{"id":"f1","name":"doc.txt","size":8,"eTag":"v2","file":{}}],"@odata.deltaLink":%q}`, base+"/delta2")
+		case r.URL.Path == "/me/drive/items/f1":
+			fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/bytes")
+		case r.URL.Path == "/bytes":
+			fmt.Fprint(w, "cloud-v2")
+		default:
+			http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 400)
+		}
+	})
+	base = s.g.Base
+	s.cfg.DownloadFromCloud = true
+	s.cfg.UploadFromLocal = true
+	s.deltaLink = base + "/delta1"
+	if err := store.SetMeta(ctx, s.db, "delta_link", s.deltaLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep another tracked file locally so the empty-root circuit breaker does not trip.
+	keepPath := filepath.Join(s.cfg.LocalPath, "keep.txt")
+	if err := os.WriteFile(keepPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keepHash, _ := scan.HashFile(keepPath)
+	if err := store.UpsertItem(ctx, s.db, store.Item{ID: "k1", PathRel: "keep.txt", ETag: "kv1", Shasum: keepHash, Size: 4}); err != nil {
+		t.Fatal(err)
+	}
+	// doc.txt is tracked in DB (v1) but deleted locally.
+	if err := store.UpsertItem(ctx, s.db, store.Item{ID: "f1", PathRel: "doc.txt", ETag: "v1", Shasum: "old-hash", Size: 8}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if gotDeletePath != "/me/drive/items/f1" {
+		t.Fatalf("expected delete by item ID /me/drive/items/f1, got %q", gotDeletePath)
+	}
+	if gotIfMatch != "v1" {
+		t.Fatalf("expected If-Match: v1 on delete, got %q", gotIfMatch)
+	}
+	data, err := os.ReadFile(filepath.Join(s.cfg.LocalPath, "doc.txt"))
+	if err != nil || string(data) != "cloud-v2" {
+		t.Fatalf("newer cloud version not restored after 412 delete conflict: %q %v", data, err)
+	}
+	if it, err := store.GetByID(ctx, s.db, "f1"); err != nil || it.ETag != "v2" {
+		t.Fatalf("DB not updated to v2: %+v %v", it, err)
+	}
+}
+
+func TestUploadNewFileUsesIfNoneMatchAndHandlesConflict(t *testing.T) {
+	ctx := context.Background()
+	var sawIfNoneMatch bool
+	var sawConflictFail bool
+	var conflictUploaded bool
+	s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			http.Error(w, "unexpected "+r.Method, 400)
+			return
+		}
+		if strings.Contains(r.URL.Path, "local-conflict-") {
+			conflictUploaded = true
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"id":"copy-id","eTag":"copy-tag","size":5}`)
+			return
+		}
+		if r.Header.Get("If-None-Match") == "*" {
+			sawIfNoneMatch = true
+		}
+		if r.URL.Query().Get("@microsoft.graph.conflictBehavior") == "fail" {
+			sawConflictFail = true
+		}
+		http.Error(w, "already exists", http.StatusConflict)
+	})
+	if err := os.WriteFile(filepath.Join(s.cfg.LocalPath, "new.txt"), []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.localScanAndUpload(ctx); err != nil {
+		t.Fatalf("localScanAndUpload: %v", err)
+	}
+	if !sawIfNoneMatch {
+		t.Fatal("expected If-None-Match: * for new file upload")
+	}
+	if !sawConflictFail {
+		t.Fatal("expected @microsoft.graph.conflictBehavior=fail for new file upload")
+	}
+	if !conflictUploaded {
+		t.Fatal("expected conflict copy upload when cloud file already exists")
+	}
+}
+
+func TestUploadConflictUseCloudRevertsLocalAndKeepBothPreservesHash(t *testing.T) {
+	t.Run("UseCloud downloads cloud version and stops re-uploading", func(t *testing.T) {
+		ctx := context.Background()
+		var base string
+		var puts atomic.Int32
+		s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut:
+				puts.Add(1)
+				http.Error(w, "etag mismatch", http.StatusPreconditionFailed)
+			case r.URL.Path == "/me/drive/root:/a.txt":
+				fmt.Fprint(w, `{"id":"f1","name":"a.txt","eTag":"e2","size":8,"file":{}}`)
+			case r.URL.Path == "/me/drive/items/f1":
+				fmt.Fprintf(w, `{"@microsoft.graph.downloadUrl":%q}`, base+"/bytes")
+			case r.URL.Path == "/bytes":
+				fmt.Fprint(w, "cloud-v2")
+			default:
+				http.Error(w, "unexpected "+r.Method+" "+r.URL.Path, 400)
+			}
+		})
+		base = s.g.Base
+		s.resolveConflict = func(path, direction string) ui.ConflictChoice { return ui.UseCloud }
+
+		lp := filepath.Join(s.cfg.LocalPath, "a.txt")
+		if err := os.WriteFile(lp, []byte("local-edit"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertItem(ctx, s.db, store.Item{ID: "f1", PathRel: "a.txt", ETag: "e1", Shasum: "old-hash", Size: 3}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := s.localScanAndUpload(ctx); err != nil {
+			t.Fatalf("first upload pass: %v", err)
+		}
+		if data, err := os.ReadFile(lp); err != nil || string(data) != "cloud-v2" {
+			t.Fatalf("UseCloud did not revert local file: %q %v", data, err)
+		}
+		// Second upload pass must NOT upload local over cloud.
+		if err := s.localScanAndUpload(ctx); err != nil {
+			t.Fatalf("second upload pass: %v", err)
+		}
+		if puts.Load() != 1 {
+			t.Fatalf("expected 1 PUT total, got %d (re-uploaded after UseCloud)", puts.Load())
+		}
+	})
+
+	t.Run("KeepBoth preserves original DB hash and ETag", func(t *testing.T) {
+		ctx := context.Background()
+		s := regressionSyncer(t, func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "local-conflict-") {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(201)
+				fmt.Fprint(w, `{"id":"copy-id","eTag":"copy-tag","size":10}`)
+				return
+			}
+			http.Error(w, "etag mismatch", http.StatusPreconditionFailed)
+		})
+		s.resolveConflict = func(path, direction string) ui.ConflictChoice { return ui.KeepBoth }
+
+		lp := filepath.Join(s.cfg.LocalPath, "a.txt")
+		if err := os.WriteFile(lp, []byte("local-edit"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertItem(ctx, s.db, store.Item{ID: "f1", PathRel: "a.txt", ETag: "e1", Shasum: "old-hash", Size: 3}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := s.localScanAndUpload(ctx); err != nil {
+			t.Fatalf("localScanAndUpload: %v", err)
+		}
+		it, err := store.GetByPathFull(ctx, s.db, "a.txt")
+		if err != nil || it.ID != "f1" || it.ETag != "e1" || it.Shasum != "old-hash" {
+			t.Fatalf("KeepBoth corrupted original DB tracking: %+v %v", it, err)
+		}
+	})
 }

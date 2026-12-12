@@ -265,10 +265,25 @@ func (c *Client) ListChildren(ctx context.Context, relPath string) ([]DriveItem,
 func (c *Client) DeleteByPath(ctx context.Context, relPath string) error {
 	safe := escapePathSegments(relPath)
 	u := fmt.Sprintf("%s/me/drive/root:%s:", c.Base, safe)
+	return c.deleteURL(ctx, u, "")
+}
+
+// DeleteByID deletes a drive item by its Graph ID. When ifMatch is non-empty,
+// the If-Match header is sent so the server rejects the delete with HTTP 412
+// if the cloud item has been modified since the caller last synced it.
+func (c *Client) DeleteByID(ctx context.Context, itemID, ifMatch string) error {
+	u := fmt.Sprintf("%s/me/drive/items/%s", c.Base, url.PathEscape(itemID))
+	return c.deleteURL(ctx, u, ifMatch)
+}
+
+func (c *Client) deleteURL(ctx context.Context, u, ifMatch string) error {
 	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, "DELETE", u, nil)
 		if err != nil {
 			return nil, fmt.Errorf("build delete request: %w", err)
+		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
 		}
 		return req, nil
 	}, 3)
@@ -432,8 +447,21 @@ func renameWithRetry(src, dest string) error {
 }
 
 func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch string) (*DriveItem, error) {
+	return c.uploadSmall(ctx, relPath, localPath, ifMatch, false)
+}
+
+// UploadSmallCreate uploads a new small file with If-None-Match: * so an
+// existing cloud file at relPath is not silently overwritten.
+func (c *Client) UploadSmallCreate(ctx context.Context, relPath, localPath string) (*DriveItem, error) {
+	return c.uploadSmall(ctx, relPath, localPath, "", true)
+}
+
+func (c *Client) uploadSmall(ctx context.Context, relPath, localPath, ifMatch string, ifNoneMatch bool) (*DriveItem, error) {
 	safe := escapePathSegments(relPath)
 	u := fmt.Sprintf("%s/me/drive/root:%s:/content", c.Base, safe)
+	if ifNoneMatch {
+		u += "?@microsoft.graph.conflictBehavior=fail"
+	}
 
 	var lastErr error
 	var nextDelay time.Duration
@@ -473,7 +501,9 @@ func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 		}
 		req.ContentLength = fi.Size()
 		req.Header.Set("Content-Type", "application/octet-stream")
-		if ifMatch != "" {
+		if ifNoneMatch {
+			req.Header.Set("If-None-Match", "*")
+		} else if ifMatch != "" {
 			req.Header.Set("If-Match", ifMatch)
 		}
 
@@ -518,7 +548,17 @@ func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 // UploadLarge preserves the parallel argument for config/API compatibility, but
 // Graph requires fragments within one session to be sent sequentially. Different
 // files can still upload concurrently through the syncer's upload workers.
-func (c *Client) UploadLarge(ctx context.Context, relPath, localPath, ifMatch string, chunkMB, _ int) (*DriveItem, error) {
+func (c *Client) UploadLarge(ctx context.Context, relPath, localPath, ifMatch string, chunkMB, parallel int) (*DriveItem, error) {
+	return c.uploadLarge(ctx, relPath, localPath, ifMatch, "replace", chunkMB, parallel)
+}
+
+// UploadLargeCreate uploads a new large file using conflictBehavior="fail" so an
+// existing cloud file at relPath is not silently overwritten.
+func (c *Client) UploadLargeCreate(ctx context.Context, relPath, localPath string, chunkMB, parallel int) (*DriveItem, error) {
+	return c.uploadLarge(ctx, relPath, localPath, "", "fail", chunkMB, parallel)
+}
+
+func (c *Client) uploadLarge(ctx context.Context, relPath, localPath, ifMatch, conflictBehavior string, chunkMB, _ int) (*DriveItem, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, err
@@ -530,6 +570,9 @@ func (c *Client) UploadLarge(ctx context.Context, relPath, localPath, ifMatch st
 	}
 	size := stat.Size()
 	if size == 0 {
+		if conflictBehavior == "fail" {
+			return c.UploadSmallCreate(ctx, relPath, localPath)
+		}
 		return c.UploadSmall(ctx, relPath, localPath, ifMatch)
 	}
 	if chunkMB <= 0 {
@@ -545,7 +588,7 @@ func (c *Client) UploadLarge(ctx context.Context, relPath, localPath, ifMatch st
 	if chunk < fragment {
 		chunk = fragment
 	}
-	sessURL, err := c.createUploadSession(ctx, escapePathSegments(relPath), ifMatch)
+	sessURL, err := c.createUploadSession(ctx, escapePathSegments(relPath), ifMatch, conflictBehavior)
 	if err != nil {
 		return nil, err
 	}
@@ -716,10 +759,14 @@ func (c *Client) cancelUploadSession(sessURL string) {
 	}
 }
 
-func (c *Client) createUploadSession(ctx context.Context, safePath, ifMatch string) (string, error) {
+func (c *Client) createUploadSession(ctx context.Context, safePath, ifMatch, conflictBehavior string) (string, error) {
+	if conflictBehavior == "" {
+		conflictBehavior = "replace"
+	}
 	u := fmt.Sprintf("%s/me/drive/root:%s:/createUploadSession", c.Base, safePath)
+	payload := fmt.Sprintf(`{"item":{"@microsoft.graph.conflictBehavior":%q}}`, conflictBehavior)
 	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
-		body := strings.NewReader(`{"item":{"@microsoft.graph.conflictBehavior":"replace"}}`)
+		body := strings.NewReader(payload)
 		req, err := http.NewRequestWithContext(ctx, "POST", u, body)
 		if err != nil {
 			return nil, fmt.Errorf("build createUploadSession request: %w", err)

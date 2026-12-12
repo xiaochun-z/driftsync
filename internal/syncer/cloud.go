@@ -65,6 +65,31 @@ func (s *Syncer) cloudDelta(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 1. Process cloud deletions before creates/updates so same-path delete+recreate
+	// (including file<->folder type replacements) never deadlocks or removes the
+	// newly created item's DB tracking record.
+	var deletedItems []graph.DriveItem
+	for _, it := range plan.items {
+		if it.Deleted != nil {
+			deletedItems = append(deletedItems, it)
+		}
+	}
+	// Delete deepest paths (files) before parent folders; non-empty folders are never trashed.
+	sort.SliceStable(deletedItems, func(i, j int) bool {
+		return len(plan.paths[deletedItems[i].ID]) > len(plan.paths[deletedItems[j].ID])
+	})
+	for _, it := range deletedItems {
+		if err := s.processDeltaItem(ctx, it, plan.paths[it.ID], &toDownload, cloudAlive); err != nil {
+			return err
+		}
+	}
+
+	// 2. Apply case-only folder renames in place before creating/downloading children.
+	if err := s.applyCaseRenameDirs(plan); err != nil {
+		return err
+	}
+
+	// 3. Process active folders and queue file downloads.
 	for _, it := range plan.items {
 		if it.Deleted != nil {
 			continue
@@ -79,14 +104,21 @@ func (s *Syncer) cloudDelta(ctx context.Context) error {
 	if err := s.cleanupRenamedPaths(ctx, plan); err != nil {
 		return err
 	}
-	// Delete files before folders; non-empty folders must never be trashed.
-	sort.SliceStable(plan.items, func(i, j int) bool { return len(plan.paths[plan.items[i].ID]) > len(plan.paths[plan.items[j].ID]) })
-	for _, it := range plan.items {
-		if it.Deleted == nil {
+
+	// 4. Retry deleted folders that only became empty after renamed files were moved out.
+	for _, it := range deletedItems {
+		rel := plan.paths[it.ID]
+		if rel == "" || rel == "." || rel == "/" {
 			continue
 		}
-		if err := s.processDeltaItem(ctx, it, plan.paths[it.ID], &toDownload, cloudAlive); err != nil {
-			return err
+		if _, alive := cloudAlive[pathKey(rel)]; alive {
+			continue
+		}
+		lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(rel))
+		if info, err := os.Lstat(lp); err == nil && info.IsDir() {
+			if err := s.handleCloudDelete(ctx, rel, lp, nil); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -142,7 +174,7 @@ func (s *Syncer) processDeltaItem(ctx context.Context, it graph.DriveItem, pathR
 		if err := os.MkdirAll(localPath, 0o755); err != nil {
 			return err
 		}
-		cloudAlive[pathRel] = struct{}{}
+		cloudAlive[pathKey(pathRel)] = struct{}{}
 		return nil
 	}
 
@@ -159,7 +191,7 @@ func (s *Syncer) processDeltaItem(ctx context.Context, it graph.DriveItem, pathR
 			ID: it.ID, PathRel: pathRel, Size: it.Size,
 			ETag: it.ETag, ModTime: mt, Sha256: sha,
 		})
-		cloudAlive[pathRel] = struct{}{}
+		cloudAlive[pathKey(pathRel)] = struct{}{}
 	}
 	return nil
 }
@@ -189,11 +221,13 @@ func (s *Syncer) handleCloudDelete(ctx context.Context, pathRel, localPath strin
 		if isDirty {
 			log.Printf("[SAFETY] Skipping cloud deletion for %s: local file has modifications.", pathRel)
 			shouldDelete = false
-			s.dbMu.Lock()
-			err := store.DeleteByPath(ctx, s.db, pathRel)
-			s.dbMu.Unlock()
-			if err != nil {
-				return err
+			if dbOld != nil {
+				s.dbMu.Lock()
+				err := store.DeleteByID(ctx, s.db, dbOld.ID)
+				s.dbMu.Unlock()
+				if err != nil {
+					return err
+				}
 			}
 		}
 	} else if !os.IsNotExist(err) {
@@ -206,11 +240,13 @@ func (s *Syncer) handleCloudDelete(ctx context.Context, pathRel, localPath strin
 		} else {
 			s.trackChange("delete (cloud)", pathRel, 0)
 		}
-		s.dbMu.Lock()
-		err := store.DeleteByPath(ctx, s.db, pathRel)
-		s.dbMu.Unlock()
-		if err != nil {
-			return err
+		if dbOld != nil {
+			s.dbMu.Lock()
+			err := store.DeleteByID(ctx, s.db, dbOld.ID)
+			s.dbMu.Unlock()
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -231,7 +267,7 @@ func (s *Syncer) reconcileMissing(ctx context.Context, cloudAlive map[string]str
 		if !s.filter.ShouldSync(p, false) {
 			continue
 		}
-		if _, ok := cloudAlive[p]; ok {
+		if _, ok := cloudAlive[pathKey(p)]; ok {
 			continue
 		}
 		// File is in DB but not in cloud → cloud deleted it.
@@ -330,6 +366,27 @@ func (s *Syncer) downloadWorker(ctx context.Context, t dlTask) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	if dbOld == nil {
+		byID, idErr := store.GetByID(ctx, s.db, t.ID)
+		if idErr != nil && !errors.Is(idErr, sql.ErrNoRows) {
+			return idErr
+		}
+		if byID != nil && byID.PathRel != t.PathRel && strings.EqualFold(byID.PathRel, t.PathRel) {
+			oldLP := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(byID.PathRel))
+			if isSameLocalFile(oldLP, lp) {
+				if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, oldLP); err != nil {
+					return err
+				}
+				if strings.EqualFold(filepath.Dir(oldLP), filepath.Dir(lp)) && filepath.Base(oldLP) != filepath.Base(lp) {
+					src := filepath.Join(filepath.Dir(lp), filepath.Base(oldLP))
+					if err := renameCaseOnly(src, lp); err != nil {
+						return err
+					}
+				}
+				dbOld = byID
+			}
+		}
+	}
 
 	localHash, localExists, err := s.localHash(lp)
 	if err != nil {
@@ -341,6 +398,15 @@ func (s *Syncer) downloadWorker(ctx context.Context, t dlTask) error {
 
 	// Echo suppression: both sides match DB → already in sync.
 	if localExists && dbOld != nil && !localChanged && !cloudChanged {
+		if dbOld.PathRel != t.PathRel {
+			s.dbMu.Lock()
+			err := store.UpsertItem(ctx, s.db, store.Item{
+				ID: t.ID, PathRel: t.PathRel, ETag: t.ETag, Size: t.Size, Mtime: dbOld.Mtime,
+				Shasum: dbOld.Shasum, LastSrc: "cloud", LastSync: time.Now().Unix(),
+			})
+			s.dbMu.Unlock()
+			return err
+		}
 		return nil
 	}
 

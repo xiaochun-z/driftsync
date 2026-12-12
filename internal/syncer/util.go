@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,6 +57,46 @@ func makeConflictName(pathRel, tag string) string {
 	base := strings.TrimSuffix(filepath.Base(pathRel), ext)
 	name := fmt.Sprintf("%s.%s-conflict-%s-%s%s", base, tag, time.Now().Format("20060102-150405"), rand.Text(), ext)
 	return filepath.ToSlash(filepath.Join(filepath.Dir(pathRel), name))
+}
+
+// pathKey normalizes a relative path for set lookups on case-insensitive
+// filesystems (Windows and macOS).
+func pathKey(rel string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(rel)
+	}
+	return rel
+}
+
+// isSameLocalFile reports whether two local paths refer to the same existing
+// filesystem entry (e.g. a case-only rename on Windows/macOS).
+func isSameLocalFile(a, b string) bool {
+	ia, errA := os.Lstat(a)
+	if errA != nil {
+		return false
+	}
+	ib, errB := os.Lstat(b)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(ia, ib)
+}
+
+// renameCaseOnly updates the on-disk casing of an entry on case-insensitive
+// filesystems via a two-step rename through a sibling temporary name.
+func renameCaseOnly(oldPath, newPath string) error {
+	if oldPath == newPath {
+		return nil
+	}
+	tmpPath := filepath.Join(filepath.Dir(oldPath), ".driftsync-tmp-case-"+rand.Text())
+	if err := os.Rename(oldPath, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, newPath); err != nil {
+		_ = os.Rename(tmpPath, oldPath)
+		return err
+	}
+	return nil
 }
 
 // --- Trash & Path Safety ---
