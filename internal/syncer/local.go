@@ -204,6 +204,9 @@ enqueue:
 // uploads if changed. Conflict resolution is applied on HTTP 412.
 func (s *Syncer) uploadWorker(ctx context.Context, e scan.Entry) error {
 	lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(e.PathRel))
+	if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, lp); err != nil {
+		return err
+	}
 	h, err := scan.HashFile(lp)
 	if err != nil {
 		return err
@@ -279,10 +282,17 @@ func (s *Syncer) uploadWorker(ctx context.Context, e scan.Entry) error {
 		return err
 	}
 
+	// Prefer the SHA-256 hash reported by the cloud when available, so if the
+	// local file changed mid-upload the DB reflects what the cloud actually stored.
+	savedHash := h
+	if it.File != nil && it.File.Hashes != nil && it.File.Hashes.Sha256Hash != "" {
+		savedHash = strings.ToLower(it.File.Hashes.Sha256Hash)
+	}
+
 	s.dbMu.Lock()
 	err = store.UpsertItem(ctx, s.db, store.Item{
 		ID: it.ID, PathRel: e.PathRel, ETag: it.ETag, Size: it.Size, Mtime: e.Mtime,
-		Shasum: h, LastSrc: "local", LastSync: time.Now().Unix(),
+		Shasum: savedHash, LastSrc: "local", LastSync: time.Now().Unix(),
 	})
 	s.dbMu.Unlock()
 	if err != nil {

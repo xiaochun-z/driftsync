@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -95,11 +96,9 @@ type DriveItem struct {
 
 func (c *Client) GetItemByID(ctx context.Context, id string) (*DriveItem, error) {
 	u := c.Base + "/me/drive/items/" + url.PathEscape(id)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +140,13 @@ func (c *Client) RootDelta(ctx context.Context, deltaLink string) (*DeltaRespons
 	} else {
 		u = c.Base + "/me/drive/root/delta"
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build delta request: %w", err)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build delta request: %w", err)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -186,11 +187,13 @@ func escapePathSegments(rel string) string {
 func (c *Client) GetItemByPath(ctx context.Context, relPath string) (*DriveItem, error) {
 	safe := escapePathSegments(relPath)
 	u := fmt.Sprintf("%s/me/drive/root:%s", c.Base, safe)
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build get-item request: %w", err)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build get-item request: %w", err)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +222,14 @@ func (c *Client) ListChildren(ctx context.Context, relPath string) ([]DriveItem,
 
 	// Follow pagination
 	for u != "" {
-		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-		if err != nil {
-			return nil, fmt.Errorf("build list-children request: %w", err)
-		}
-
-		resp, err := c.HTTP.Do(req)
+		pageURL := u
+		resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, "GET", pageURL, nil)
+			if err != nil {
+				return nil, fmt.Errorf("build list-children request: %w", err)
+			}
+			return req, nil
+		}, 3)
 		if err != nil {
 			return nil, err
 		}
@@ -260,11 +265,13 @@ func (c *Client) ListChildren(ctx context.Context, relPath string) ([]DriveItem,
 func (c *Client) DeleteByPath(ctx context.Context, relPath string) error {
 	safe := escapePathSegments(relPath)
 	u := fmt.Sprintf("%s/me/drive/root:%s:", c.Base, safe)
-	req, err := http.NewRequestWithContext(ctx, "DELETE", u, nil)
-	if err != nil {
-		return fmt.Errorf("build delete request: %w", err)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "DELETE", u, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build delete request: %w", err)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return err
 	}
@@ -284,11 +291,13 @@ func (c *Client) DownloadTo(ctx context.Context, itemID, destPath string) error 
 // replacing the destination. Failed verification never removes the old file.
 func (c *Client) DownloadToChecked(ctx context.Context, itemID, destPath, expectedSHA string, beforeReplace func() error) error {
 	u := fmt.Sprintf("%s/me/drive/items/%s", c.Base, url.PathEscape(itemID))
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
-	if err != nil {
-		return fmt.Errorf("build item-meta request: %w", err)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build item-meta request: %w", err)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return err
 	}
@@ -309,13 +318,14 @@ func (c *Client) DownloadToChecked(ctx context.Context, itemID, destPath, expect
 		return err
 	}
 
-	// Disable timeout for large file downloads; rely on ctx cancellation instead.
-	plain := &http.Client{Timeout: 0}
-	req2, err := http.NewRequestWithContext(ctx, "GET", dl, nil)
-	if err != nil {
-		return fmt.Errorf("build download request: %w", err)
-	}
-	resp2, err := plain.Do(req2)
+	// Reuse shared unauthenticated client (Timeout: 0); rely on ctx cancellation for large files.
+	resp2, err := doWithRetry(ctx, c.uploadClient(), func() (*http.Request, error) {
+		req2, err := http.NewRequestWithContext(ctx, "GET", dl, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build download request: %w", err)
+		}
+		return req2, nil
+	}, 3)
 	if err != nil {
 		return err
 	}
@@ -426,20 +436,32 @@ func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 	u := fmt.Sprintf("%s/me/drive/root:%s:/content", c.Base, safe)
 
 	var lastErr error
-	// Retry loop for network blips or Windows file locks
+	var nextDelay time.Duration
+	// Retry loop for network blips, 429/5xx, or Windows file locks
 	for attempt := 0; attempt < 5; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if attempt > 0 {
-			if err := waitRetry(ctx, time.Duration(attempt*500)*time.Millisecond); err != nil {
+			delay := nextDelay
+			if delay <= 0 {
+				delay = time.Duration(attempt*500) * time.Millisecond
+			}
+			if err := waitRetry(ctx, delay); err != nil {
 				return nil, err
 			}
+			nextDelay = 0
 		}
 
 		// Re-open file in each attempt to handle Windows file locking/sharing violations
 		f, err := os.Open(localPath)
 		if err != nil {
+			lastErr = err
+			continue
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
 			lastErr = err
 			continue
 		}
@@ -449,6 +471,7 @@ func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 			f.Close()
 			return nil, err // Fatal: URL construction failed
 		}
+		req.ContentLength = fi.Size()
 		req.Header.Set("Content-Type", "application/octet-stream")
 		if ifMatch != "" {
 			req.Header.Set("If-Match", ifMatch)
@@ -464,6 +487,7 @@ func (c *Client) UploadSmall(ctx context.Context, relPath, localPath, ifMatch st
 		// 429 Too Many Requests or 5xx Server Errors -> Retry
 		// 412 Precondition Failed -> Do NOT retry (it's a logic conflict)
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			nextDelay = retryDelay(resp, attempt)
 			b, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			f.Close()
@@ -559,7 +583,7 @@ func (c *Client) UploadLarge(ctx context.Context, relPath, localPath, ifMatch st
 			}
 			retry := requestErr != nil || status == 429 || status >= 500
 			if retry && attempt < 4 {
-				if err := waitRetry(ctx, time.Duration(1<<attempt)*200*time.Millisecond); err != nil {
+				if err := waitRetry(ctx, retryDelay(resp, attempt)); err != nil {
 					return nil, err
 				}
 				continue
@@ -606,6 +630,70 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// retryDelay honors Retry-After on 429/503 responses (capped at 60s) and falls
+// back to exponential backoff.
+func retryDelay(resp *http.Response, attempt int) time.Duration {
+	if resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+				if secs > 60 {
+					secs = 60
+				}
+				return time.Duration(secs) * time.Second
+			}
+			if t, err := http.ParseTime(ra); err == nil {
+				d := time.Until(t)
+				if d < 0 {
+					d = 0
+				}
+				if d > 60*time.Second {
+					d = 60 * time.Second
+				}
+				return d
+			}
+		}
+	}
+	return time.Duration(1<<attempt) * 200 * time.Millisecond
+}
+
+func doWithRetry(ctx context.Context, client *http.Client, buildReq func() (*http.Request, error), maxAttempts int) (*http.Response, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt+1 < maxAttempts && ctx.Err() == nil {
+				if werr := waitRetry(ctx, retryDelay(nil, attempt)); werr != nil {
+					return nil, werr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt+1 < maxAttempts {
+			delay := retryDelay(resp, attempt)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if werr := waitRetry(ctx, delay); werr != nil {
+				return nil, werr
+			}
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
+}
+
 func (c *Client) uploadClient() *http.Client {
 	if c.UploadHTTP != nil {
 		return c.UploadHTTP
@@ -630,16 +718,18 @@ func (c *Client) cancelUploadSession(sessURL string) {
 
 func (c *Client) createUploadSession(ctx context.Context, safePath, ifMatch string) (string, error) {
 	u := fmt.Sprintf("%s/me/drive/root:%s:/createUploadSession", c.Base, safePath)
-	body := strings.NewReader(`{"item":{"@microsoft.graph.conflictBehavior":"replace"}}`)
-	req, err := http.NewRequestWithContext(ctx, "POST", u, body)
-	if err != nil {
-		return "", fmt.Errorf("build createUploadSession request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if ifMatch != "" {
-		req.Header.Set("If-Match", ifMatch)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := doWithRetry(ctx, c.HTTP, func() (*http.Request, error) {
+		body := strings.NewReader(`{"item":{"@microsoft.graph.conflictBehavior":"replace"}}`)
+		req, err := http.NewRequestWithContext(ctx, "POST", u, body)
+		if err != nil {
+			return nil, fmt.Errorf("build createUploadSession request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		return req, nil
+	}, 3)
 	if err != nil {
 		return "", err
 	}

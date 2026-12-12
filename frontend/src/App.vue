@@ -28,7 +28,16 @@ interface LogMsg {
   type: string;
   text: string;
 }
+const MAX_LOG_ENTRIES = 2000
 const syncLog = ref<LogMsg[]>([])
+const logSeq = ref(0)
+const pushLog = (entry: LogMsg) => {
+  syncLog.value.push(entry)
+  if (syncLog.value.length > MAX_LOG_ENTRIES) {
+    syncLog.value.splice(0, syncLog.value.length - MAX_LOG_ENTRIES)
+  }
+  logSeq.value++
+}
 const isCopied = ref(false)
 
 const logContainer = ref<HTMLElement | null>(null)
@@ -73,7 +82,7 @@ const wizardSelectAll = ref(false)
 const folderNodeRefs = ref<any[]>([])
 const setupFolderNodeRefs = ref<any[]>([])
 
-const loadWizardNodes = async () => {
+const loadWizardNodes = async (rethrow = false) => {
   loadingWizardNodes.value = true
   try {
     const items = await GetRemoteItems("")
@@ -85,8 +94,12 @@ const loadWizardNodes = async () => {
     }))
   } catch (e) {
     console.error("Failed to load root folders:", e)
+    if (rethrow) {
+      throw e
+    }
+  } finally {
+    loadingWizardNodes.value = false
   }
-  loadingWizardNodes.value = false
 }
 
 const handleLogScroll = () => {
@@ -95,7 +108,7 @@ const handleLogScroll = () => {
   isScrolledUp.value = scrollHeight - scrollTop - clientHeight > 10
 }
 
-watch(syncLog, () => {
+watch(logSeq, () => {
   if (!isScrolledUp.value) {
     nextTick(() => {
       if (logContainer.value) {
@@ -103,7 +116,7 @@ watch(syncLog, () => {
       }
     })
   }
-}, { deep: true })
+})
 
 watch(currentTab, (newTab) => {
   if (newTab === 'settings' && wizardRootNodes.value.length === 0 && !loadingWizardNodes.value) {
@@ -141,7 +154,7 @@ onMounted(async () => {
 
   EventsOn("loginSuccess", () => {
     showAuthModal.value = false
-    syncLog.value.push({ type: 'info', text: "Login successful." })
+    pushLog({ type: 'info', text: "Login successful." })
   })
 
   await loadConfig()
@@ -149,20 +162,27 @@ onMounted(async () => {
   EventsOn("syncEvent", (msg: string) => {
     let t = 'info'
     let ttext = msg
-    if (msg.startsWith('[DOWNLOAD]')) { t = 'D'; ttext = msg.replace('[DOWNLOAD] ', '') }
-    else if (msg.startsWith('[UPLOAD]')) { t = 'U'; ttext = msg.replace('[UPLOAD] ', '') }
-    else if (msg.startsWith('[DELETE]')) { t = 'X'; ttext = msg.replace('[DELETE] ', '') }
-    syncLog.value.push({ type: t, text: ttext })
+    if (msg.startsWith('[DOWNLOAD]')) {
+      t = 'D'
+      ttext = msg.replace(/^\[DOWNLOAD\]\s*/, '')
+    } else if (msg.startsWith('[UPLOAD]')) {
+      t = 'U'
+      ttext = msg.replace(/^\[UPLOAD\]\s*/, '')
+    } else if (msg.startsWith('[DELETE') || msg.startsWith('[CLEANUP')) {
+      t = 'X'
+      ttext = msg.replace(/^\[(?:DELETE|CLEANUP)[^\]]*\]\s*/, '')
+    }
+    pushLog({ type: t, text: ttext })
   })
 
   EventsOn("syncStarted", () => {
     isSyncing.value = true
-    syncLog.value.push({ type: 'info', text: "Sync started..." })
+    pushLog({ type: 'info', text: "Sync started..." })
   })
 
   EventsOn("syncCompleted", () => {
     isSyncing.value = false
-    syncLog.value.push({ type: 'info', text: "Sync completed." })
+    pushLog({ type: 'info', text: "Sync completed." })
     // Invalidate the frontend tree cache to reflect deleted/added files
     wizardRootNodes.value = []
     if (currentTab.value === 'settings' || currentTab.value === 'setup') {
@@ -307,11 +327,11 @@ const startSync = async () => {
     syncLog.value = [{ type: 'info', text: "Authenticating and fetching remote directories..." }]
     isSyncing.value = true
     try {
-      await loadWizardNodes()
+      await loadWizardNodes(true)
       currentTab.value = 'setup'
       syncLog.value = []
     } catch (e: any) {
-      syncLog.value.push({ type: 'info', text: "Error: " + e })
+      pushLog({ type: 'info', text: "Error: " + e })
     } finally {
       isSyncing.value = false
     }
@@ -323,7 +343,7 @@ const startSync = async () => {
   try {
     await StartSync()
   } catch (e: any) {
-    syncLog.value.push({ type: 'info', text: "Error: " + e })
+    pushLog({ type: 'info', text: "Error: " + e })
     isSyncing.value = false
   }
 }
@@ -335,7 +355,7 @@ const stopSync = async () => {
     console.error(e)
   }
   isSyncing.value = false
-  syncLog.value.push({ type: 'info', text: "Sync stopped by user." })
+  pushLog({ type: 'info', text: "Sync stopped by user." })
 }
 
 const openBrowser = () => {

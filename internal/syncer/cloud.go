@@ -136,6 +136,9 @@ func (s *Syncer) processDeltaItem(ctx context.Context, it graph.DriveItem, pathR
 		if !s.filter.ShouldSync(pathRel, true) {
 			return nil
 		}
+		if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, localPath); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(localPath, 0o755); err != nil {
 			return err
 		}
@@ -163,6 +166,9 @@ func (s *Syncer) processDeltaItem(ctx context.Context, it graph.DriveItem, pathR
 
 // handleCloudDelete applies a cloud-side deletion to the local filesystem.
 func (s *Syncer) handleCloudDelete(ctx context.Context, pathRel, localPath string, dbOld *store.Item) error {
+	if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, localPath); err != nil {
+		return err
+	}
 	shouldDelete := true
 	if info, err := os.Stat(localPath); err == nil {
 		if info.IsDir() {
@@ -313,6 +319,9 @@ func (s *Syncer) processDownloads(ctx context.Context, tasks []dlTask) error {
 // downloadWorker resolves conflicts and downloads a single file from the cloud.
 func (s *Syncer) downloadWorker(ctx context.Context, t dlTask) error {
 	lp := filepath.Join(s.cfg.LocalPath, filepath.FromSlash(t.PathRel))
+	if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, lp); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
 		return err
 	}

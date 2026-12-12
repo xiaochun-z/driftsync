@@ -217,3 +217,38 @@ func TestIsDangerousPath(t *testing.T) {
 		t.Errorf("expected normal temp subfolder %q to be safe", safePath)
 	}
 }
+
+func TestLocateFile_RejectsUnsupportedTarget(t *testing.T) {
+	a := NewApp()
+	if err := a.LocateFile("/etc/passwd"); err == nil {
+		t.Fatal("expected LocateFile to reject unsupported path")
+	}
+	if err := a.LocateFile("../secret.txt"); err == nil {
+		t.Fatal("expected LocateFile to reject relative path")
+	}
+}
+
+func TestSaveConfig_RejectsWhileSyncRunning(t *testing.T) {
+	a := NewApp()
+	a.cancelFn = func() {}
+	defer func() { a.cancelFn = nil }()
+
+	err := a.SaveConfig(&config.Config{
+		Tenant:    "consumers",
+		ClientID:  "abc",
+		LocalPath: t.TempDir(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "while sync is running") {
+		t.Fatalf("expected error while sync is running, got %v", err)
+	}
+}
+
+func TestSyncRulesKey_NilEqualsEmpty(t *testing.T) {
+	if syncRulesKey(nil) != syncRulesKey(&config.SelectiveYAML{}) {
+		t.Fatalf("nil and empty SelectiveYAML should produce identical keys: %q vs %q",
+			syncRulesKey(nil), syncRulesKey(&config.SelectiveYAML{}))
+	}
+	if syncRulesKey(nil) == syncRulesKey(&config.SelectiveYAML{Exclude: []string{"/a"}}) {
+		t.Fatal("non-empty exclude rule should differ from nil")
+	}
+}

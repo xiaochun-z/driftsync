@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"log"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xiaochun-z/driftsync/internal/graph"
 )
@@ -56,32 +58,96 @@ func makeConflictName(pathRel, tag string) string {
 	return filepath.ToSlash(filepath.Join(filepath.Dir(pathRel), name))
 }
 
-// --- Trash ---
+// --- Trash & Path Safety ---
+
+// ensureWithinRootNoSymlink verifies target stays inside root and that no
+// existing path component strictly under root is a symbolic link.
+func ensureWithinRootNoSymlink(root, target string) error {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return fmt.Errorf("invalid sync path %q: %w", target, err)
+	}
+	if rel == "." {
+		return nil
+	}
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("path escapes sync root: %q", target)
+	}
+	cur := root
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to traverse symlink inside sync root: %s", cur)
+		}
+	}
+	return nil
+}
+
+func trimUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	out := s[:maxBytes]
+	for len(out) > 0 && !utf8.ValidString(out) {
+		out = out[:len(out)-1]
+	}
+	return out
+}
 
 // moveToTrash moves path into .driftsync_trash/ with a timestamped name that
 // encodes the original relative path, preventing collisions and aiding recovery.
-func (s *Syncer) moveToTrash(path string) error {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return nil
+func (s *Syncer) moveToTrash(p string) error {
+	if err := ensureWithinRootNoSymlink(s.cfg.LocalPath, p); err != nil {
+		return err
 	}
-	// Never operate inside the trash folder itself.
-	if strings.Contains(path, ".driftsync_trash") {
+	if _, err := os.Lstat(p); os.IsNotExist(err) {
 		return nil
 	}
 
 	trashDir := filepath.Join(s.cfg.LocalPath, ".driftsync_trash")
+	// Never operate inside the trash folder itself.
+	if relTrash, err := filepath.Rel(trashDir, p); err == nil && (relTrash == "." || filepath.IsLocal(relTrash)) {
+		return nil
+	}
+
 	if err := os.MkdirAll(trashDir, 0o755); err != nil {
 		return err
 	}
 
-	rel, err := filepath.Rel(s.cfg.LocalPath, path)
+	rel, err := filepath.Rel(s.cfg.LocalPath, p)
 	if err != nil {
-		rel = filepath.Base(path)
+		rel = filepath.Base(p)
 	}
-	safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(filepath.ToSlash(rel))
+	slashRel := filepath.ToSlash(rel)
+	safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(slashRel)
 	ts := time.Now().Format("20060102-150405.000") // millisecond precision avoids collisions
-	dest := filepath.Join(trashDir, fmt.Sprintf("%s.%s.deleted", safeName, ts))
-	return os.Rename(path, dest)
+	suffix := fmt.Sprintf(".%s.deleted", ts)
+
+	// Guard against ENAMETOOLONG (255-byte filename limit on most filesystems).
+	const maxTrashNameBytes = 200
+	if len(safeName)+len(suffix) > maxTrashNameBytes {
+		sum := sha256.Sum256([]byte(slashRel))
+		hashTag := fmt.Sprintf("_%x", sum[:6])
+		base := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(filepath.Base(p))
+		budget := maxTrashNameBytes - len(suffix) - len(hashTag)
+		if budget < 16 {
+			budget = 16
+		}
+		safeName = trimUTF8Bytes(base, budget) + hashTag
+	}
+
+	dest := filepath.Join(trashDir, safeName+suffix)
+	return os.Rename(p, dest)
 }
 
 // --- Change tracking and summary ---

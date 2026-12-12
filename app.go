@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,11 +22,13 @@ import (
 
 // App struct
 type App struct {
-	ctx      context.Context
-	syncCtx  context.Context
-	cancelFn context.CancelFunc
-	syncMu   sync.Mutex
-	syncWg   sync.WaitGroup
+	ctx           context.Context
+	syncCtx       context.Context
+	cancelFn      context.CancelFunc
+	remoteCancels map[int]context.CancelFunc
+	nextRemoteID  int
+	syncMu        sync.Mutex
+	syncWg        sync.WaitGroup
 }
 
 // isDangerousPath checks whether a path is root, user home, current directory, or a critical system directory.
@@ -145,7 +148,21 @@ func (a *App) GetConfig() (*config.Config, error) {
 	return cfg, nil
 }
 
+func syncRulesKey(s *config.SelectiveYAML) string {
+	if s == nil || (len(s.Include) == 0 && len(s.Exclude) == 0) {
+		return ""
+	}
+	return "in:" + strings.Join(s.Include, "|") + ";ex:" + strings.Join(s.Exclude, "|")
+}
+
 func (a *App) SaveConfig(cfg *config.Config) error {
+	a.syncMu.Lock()
+	running := a.cancelFn != nil
+	a.syncMu.Unlock()
+	if running {
+		return fmt.Errorf("cannot save configuration while sync is running")
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -157,19 +174,15 @@ func (a *App) SaveConfig(cfg *config.Config) error {
 		return err
 	}
 
-	if oldCfg != nil && oldCfg.Sync != nil && cfg.Sync != nil {
-		oldEx := strings.Join(oldCfg.Sync.Exclude, "|")
-		newEx := strings.Join(cfg.Sync.Exclude, "|")
-		if oldEx != newEx {
-			db, err := store.Open(getDBPath())
-			if err == nil {
-				ctx := a.ctx
-				if ctx == nil {
-					ctx = context.Background()
-				}
-				_ = store.SetMeta(ctx, db, "delta_link", "")
-				db.Close()
+	if oldCfg != nil && syncRulesKey(oldCfg.Sync) != syncRulesKey(cfg.Sync) {
+		db, err := store.Open(getDBPath())
+		if err == nil {
+			ctx := a.ctx
+			if ctx == nil {
+				ctx = context.Background()
 			}
+			_ = store.SetMeta(ctx, db, "delta_link", "")
+			db.Close()
 		}
 	}
 
@@ -229,16 +242,13 @@ func (a *App) OpenDirectory(dir string) error {
 
 func (a *App) LocateFile(target string) error {
 	var absPath string
-	if target == "config.yaml" {
+	switch target {
+	case "config.yaml":
 		absPath = getConfigPath()
-	} else if target == "driftsync.db" {
+	case "driftsync.db":
 		absPath = getDBPath()
-	} else {
-		var err error
-		absPath, err = filepath.Abs(target)
-		if err != nil {
-			return err
-		}
+	default:
+		return fmt.Errorf("unsupported file target %q", target)
 	}
 
 	if _, err := os.Stat(absPath); os.IsNotExist(err) {
@@ -248,22 +258,20 @@ func (a *App) LocateFile(target string) error {
 				return err
 			}
 		} else {
-			f, err := os.Create(absPath)
-			if err != nil {
-				return err
-			}
-			f.Close()
+			// Do not create an empty 0-byte SQLite file; open its parent directory instead.
+			return a.OpenDirectory(filepath.Dir(absPath))
 		}
 	}
 
 	switch goRuntime.GOOS {
 	case "windows":
-		return exec.Command("explorer", "/select,", absPath).Start()
+		return exec.Command("explorer", "/select,"+absPath).Start()
 	case "darwin":
 		return exec.Command("open", "-R", absPath).Start()
 	default:
-		// Attempt dbus-send on Linux to highlight the file
-		err := exec.Command("dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", "array:string:file://"+absPath, "string:").Run()
+		// Attempt dbus-send on Linux to highlight the file using a properly encoded file URI
+		fileURI := (&url.URL{Scheme: "file", Path: absPath}).String()
+		err := exec.Command("dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", "array:string:"+fileURI, "string:").Run()
 		if err == nil {
 			return nil
 		}
@@ -360,6 +368,9 @@ func (a *App) StopSync() {
 	defer a.syncMu.Unlock()
 	if a.cancelFn != nil {
 		a.cancelFn()
+	}
+	for _, cancel := range a.remoteCancels {
+		cancel()
 	}
 }
 
@@ -479,6 +490,26 @@ func (a *App) StartOver() error {
 // GetRemoteItems fetches the children (files and folders) of a remote directory.
 // It handles authentication identically to StartSync.
 func (a *App) GetRemoteItems(relPath string) ([]graph.DriveItem, error) {
+	parentCtx := a.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	reqCtx, cancel := context.WithCancel(parentCtx)
+	a.syncMu.Lock()
+	if a.remoteCancels == nil {
+		a.remoteCancels = make(map[int]context.CancelFunc)
+	}
+	a.nextRemoteID++
+	reqID := a.nextRemoteID
+	a.remoteCancels[reqID] = cancel
+	a.syncMu.Unlock()
+	defer func() {
+		cancel()
+		a.syncMu.Lock()
+		delete(a.remoteCancels, reqID)
+		a.syncMu.Unlock()
+	}()
+
 	cfgPath := getConfigPath()
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -506,16 +537,16 @@ func (a *App) GetRemoteItems(relPath string) ([]graph.DriveItem, error) {
 		})
 	}
 
-	httpClient := authClient.AuthorizedClient(a.ctx)
+	httpClient := authClient.AuthorizedClient(reqCtx)
 	g := graph.NewClient(httpClient)
 
-	if err := authClient.EnsureLogin(a.ctx); err != nil {
+	if err := authClient.EnsureLogin(reqCtx); err != nil {
 		return nil, fmt.Errorf("login failed: %w", err)
 	}
 
 	runtime.EventsEmit(a.ctx, "loginSuccess")
 
-	items, err := g.ListChildren(a.ctx, relPath)
+	items, err := g.ListChildren(reqCtx, relPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list children: %w", err)
 	}

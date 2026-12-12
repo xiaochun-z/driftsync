@@ -282,3 +282,62 @@ func TestLocalDetectAndDeleteCloud_MassDeletionSafetyAbort(t *testing.T) {
 		t.Fatalf("expected mass deletion error message, got %v", err)
 	}
 }
+
+func TestMoveToTrash_LongPathAndSimilarDirName(t *testing.T) {
+	root := t.TempDir()
+	s := NewSyncer(&config.Config{LocalPath: root}, nil, nil)
+
+	// 1. Directory whose name merely contains ".driftsync_trash" must NOT be skipped.
+	similarDir := filepath.Join(root, "my.driftsync_trash_backup")
+	if err := os.MkdirAll(similarDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	similarFile := filepath.Join(similarDir, "note.txt")
+	if err := os.WriteFile(similarFile, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.moveToTrash(similarFile); err != nil {
+		t.Fatalf("moveToTrash on similar dir failed: %v", err)
+	}
+	if _, err := os.Stat(similarFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be moved to trash", similarFile)
+	}
+
+	// 2. Deeply nested path whose flattened name exceeds 255 bytes must still succeed.
+	seg := strings.Repeat("a", 50)
+	deepDir := filepath.Join(root, seg, seg, seg, seg, seg)
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deepFile := filepath.Join(deepDir, "document.txt")
+	if err := os.WriteFile(deepFile, []byte("deep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.moveToTrash(deepFile); err != nil {
+		t.Fatalf("moveToTrash on deep path failed: %v", err)
+	}
+	if _, err := os.Stat(deepFile); !os.IsNotExist(err) {
+		t.Fatalf("expected deep file to be moved to trash")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, ".driftsync_trash"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if len(e.Name()) > 200 {
+			t.Fatalf("trash filename too long (%d bytes): %s", len(e.Name()), e.Name())
+		}
+	}
+}
+
+func TestEnsureWithinRootNoSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(filepath.Dir(root), "outside.txt")
+	if err := ensureWithinRootNoSymlink(root, outside); err == nil {
+		t.Fatal("expected path escaping root to be rejected")
+	}
+	inside := filepath.Join(root, "sub", "file.txt")
+	if err := ensureWithinRootNoSymlink(root, inside); err != nil {
+		t.Fatalf("expected normal inside path to pass, got %v", err)
+	}
+}
