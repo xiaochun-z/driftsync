@@ -1,11 +1,11 @@
-# nfpm configuration for DriftSync GUI (Linux .deb / .rpm)
-# Version is injected at CI time via environment variable: NFPM_VERSION
+# nfpm configuration for DriftSync GUI (Linux .deb / .rpm / Arch)
+# Version and architecture are injected at CI time via environment variables: NFPM_VERSION, NFPM_ARCH
 # Usage:
-#   nfpm package --config build/linux/nfpm.yaml --packager deb
-#   nfpm package --config build/linux/nfpm.yaml --packager rpm
+#   NFPM_VERSION=1.0.0 NFPM_ARCH=amd64 nfpm package --config build/linux/nfpm.yaml --packager deb
+#   NFPM_VERSION=1.0.0 NFPM_ARCH=arm64 nfpm package --config build/linux/nfpm.yaml --packager rpm
 
 name: driftsync-gui
-arch: amd64
+arch: ${NFPM_ARCH}
 platform: linux
 version: ${NFPM_VERSION}
 

@@ -87,10 +87,18 @@ jobs:
             build/bin/driftsync_gui_windows_amd64.exe
             build/bin/driftsync_gui_windows_arm64.exe
 
-  # 3. 编译 GUI 程序 (Linux amd64)
+  # 3. 编译 GUI 程序 (Linux amd64 & arm64)
   build-gui-linux:
     needs: goreleaser-cli
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -120,31 +128,35 @@ jobs:
           fi
         shell: bash
 
-      - name: Build Linux amd64
-        run: wails build -platform linux/amd64 -tags webkit2_41 -ldflags "-X main.Version=${{ env.APP_VERSION }}"
+      - name: Build Linux ${{ matrix.arch }}
+        run: wails build -platform linux/${{ matrix.arch }} -tags webkit2_41 -ldflags "-X main.Version=${{ env.APP_VERSION }}"
 
       - name: Package Linux Binary (tar.gz)
         run: |
           cd build/bin
-          tar -czvf driftsync_gui_linux_amd64.tar.gz driftsync
+          tar -czvf driftsync_gui_linux_${{ matrix.arch }}.tar.gz driftsync
 
       - name: Upload tar.gz to Release
         uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
-            build/bin/driftsync_gui_linux_amd64.tar.gz
+            build/bin/driftsync_gui_linux_${{ matrix.arch }}.tar.gz
 
       - name: Upload packaging bundle (for package-gui-linux job)
         uses: actions/upload-artifact@v7
         with:
-          name: gui-linux-bundle
+          name: gui-linux-bundle-${{ matrix.arch }}
           path: build/bin/driftsync
           retention-days: 1
 
-  # 4. 打包 GUI 程序为 .deb/.rpm (Linux)
+  # 4. 打包 GUI 程序为 .deb/.rpm/.pkg.tar.zst (Linux amd64 & arm64)
   package-gui-linux:
     needs: build-gui-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -158,7 +170,7 @@ jobs:
       - name: Download packaging bundle
         uses: actions/download-artifact@v8
         with:
-          name: gui-linux-bundle
+          name: gui-linux-bundle-${{ matrix.arch }}
           path: build/bin
 
       - name: Determine Version
@@ -172,9 +184,10 @@ jobs:
       - name: Install nfpm
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 
-      - name: Package as .deb, .rpm and Arch Linux package
+      - name: Package as .deb, .rpm and Arch Linux package (${{ matrix.arch }})
         env:
           NFPM_VERSION: ${{ env.APP_VERSION }}
+          NFPM_ARCH: ${{ matrix.arch }}
         run: |
           # Strip leading 'v' — RPM version field must not start with 'v'
           export NFPM_VERSION="${NFPM_VERSION#v}"
